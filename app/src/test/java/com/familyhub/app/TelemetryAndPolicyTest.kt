@@ -3,6 +3,7 @@ package com.familyhub.app
 import android.media.AudioManager
 import com.familyhub.app.data.model.CloudUser
 import com.familyhub.app.data.model.SoundMode
+import com.familyhub.app.data.remote.RemoteLogger
 import com.familyhub.app.domain.LocationLifecycle
 import com.familyhub.app.repository.TelemetryRepository
 import org.junit.Assert.*
@@ -136,5 +137,28 @@ class TelemetryAndPolicyTest {
     fun `phone normalization strips formatting and keeps last 10 digits`() {
         assertEquals("8547871929", CloudUser.normalizePhone("+91 85478-71929"))
         assertEquals("8111854510", CloudUser.normalizePhone("8111854510"))
+    }
+
+    @Test
+    fun `logger formats device-specific versioned lines and incremental export filenames`() {
+        val deviceTag = RemoteLogger.buildDeviceTag("Google Pixel 8", "a3f91c02-9999-4444")
+        assertEquals("Google_Pixel_8-A3F91C02", deviceTag)
+
+        val line = RemoteLogger.buildLogLine(
+            timeFormatted = "2026-12-13 08:10:00.000",
+            seq = 7L,
+            level = "ACTION",
+            versionTag = "v1.0.1",
+            deviceTag = deviceTag,
+            tag = "Sync",
+            phone = "8547871929",
+            message = "ACTION: PairCompleted"
+        )
+        assertTrue(line.contains("#7 [ACTION] [v1.0.1] [Google_Pixel_8-A3F91C02] [Sync] (8547871929)"))
+
+        val f1 = RemoteLogger.buildExportFilename("1.0.1", "+91 85478-71929", "a3f91c02", 1L, "20261213_081000")
+        val f2 = RemoteLogger.buildExportFilename("v1.0.1", "+91 85478-71929", "a3f91c02", 2L, "20261213_081005")
+        assertEquals("familyhub_v1.0.1_logs_8547871929_A3F91C02_up0001_20261213_081000.txt", f1)
+        assertEquals("familyhub_v1.0.1_logs_8547871929_A3F91C02_up0002_20261213_081005.txt", f2)
     }
 }

@@ -414,9 +414,14 @@ fun ProfileScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        "Routine device logs are stored locally (zero Firebase quota used) and can be saved straight to Google Drive or mirrored via a Google Apps Script webhook.",
+                        "Logs are written locally in real time (zero Firebase quota) and stamped per device. When a Drive Webhook is set, logs upload automatically every ~2s (immediate on WARN/ERROR).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "Device: ${viewModel.loggerDeviceIdentitySummary()}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
                     )
 
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -435,9 +440,7 @@ fun ProfileScreen(
                         }
                         Button(
                             onClick = {
-                                val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-                                val tag = profile.phone.filter { it.isDigit() }.ifBlank { "device" }
-                                saveLogsToDriveLauncher.launch("familyhub_logs_${tag}_$ts.txt")
+                                saveLogsToDriveLauncher.launch(viewModel.nextDriveExportFilename())
                             },
                             modifier = Modifier.weight(1f)
                         ) {

@@ -164,7 +164,12 @@ class ProfileViewModel @Inject constructor(
 
     suspend fun readRecentLogs(): String = RemoteLogger.readRecentLogs(250)
 
-    suspend fun getFullLogText(): String = RemoteLogger.getFullLogText()
+    suspend fun getFullLogText(): String = RemoteLogger.getFullLogText(_profile.value.phone)
+
+    fun nextDriveExportFilename(): String = RemoteLogger.nextDriveExportFilename(_profile.value.phone)
+
+    fun loggerDeviceIdentitySummary(): String =
+        "${RemoteLogger.getDeviceId()} (${RemoteLogger.getDeviceModelLabel()}) • ${RemoteLogger.getVersionTag()}"
 
     fun clearLocalLogs() {
         viewModelScope.launch {

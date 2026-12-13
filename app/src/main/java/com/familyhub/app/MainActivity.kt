@@ -77,8 +77,11 @@ class MainActivity : ComponentActivity() {
                 .collectAsStateWithLifecycle(initialValue = null)
             val userProfile = loadedProfile ?: UserProfile()
 
-            LaunchedEffect(userProfile.phone, userProfile.logWebhookUrl) {
+            LaunchedEffect(userProfile.phone, userProfile.installId, userProfile.logWebhookUrl) {
                 RemoteLogger.setCurrentPhone(userProfile.phone)
+                if (userProfile.installId.isNotBlank()) {
+                    RemoteLogger.setDeviceId(userProfile.installId)
+                }
                 RemoteLogger.setWebhookUrl(userProfile.logWebhookUrl)
             }
 
@@ -152,6 +155,7 @@ class MainActivity : ComponentActivity() {
                                                 installId = installId
                                             )
                                             prefs.setUserProfile(updated)
+                                            RemoteLogger.setDeviceId(installId)
                                             RemoteLogger.setCurrentPhone(updated.phone)
                                             RemoteLogger.action(updated.phone, "MainActivity", "InitialProfileRegistered", mapOf("name" to updated.name))
                                             val ownToken = prefs.ownFcmToken.first()
@@ -213,6 +217,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val profile = prefs.userProfile.first()
                 if (profile.phone.isNotBlank()) {
+                    RemoteLogger.setDeviceId(installId)
                     RemoteLogger.setCurrentPhone(profile.phone)
                     RemoteLogger.action(profile.phone, "MainActivity", "AppOpened", mapOf("installId" to installId))
                     val ok = firestoreSync.registerOrUpdateUser(

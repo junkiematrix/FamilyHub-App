@@ -60,7 +60,11 @@ class AppPreferences @Inject constructor(
             } else {
                 UserProfile()
             }
-            val cleanUrl = if (parsed.githubUrl.isBlank() || parsed.githubUrl == "https://github.com") {
+            val cleanUrl = if (
+                parsed.githubUrl.isBlank() ||
+                parsed.githubUrl == "https://github.com" ||
+                parsed.githubUrl.startsWith("https://github.com/junkiematrix/FamilyHub-App/releases/download/")
+            ) {
                 ShareHelper.DEFAULT_GITHUB_URL
             } else {
                 parsed.githubUrl
