@@ -1,6 +1,7 @@
 package com.familyhub.app
 
 import android.media.AudioManager
+import com.familyhub.app.data.model.ActivityType
 import com.familyhub.app.data.model.BatteryData
 import com.familyhub.app.data.model.ChargingType
 import com.familyhub.app.data.model.CloudUser
@@ -244,5 +245,15 @@ class TelemetryAndPolicyTest {
         val watchers = heartbeat["watchers"] as Map<String, Long>
         assertEquals(5000L, watchers["8547871929"])
         assertEquals(5000L, heartbeat["refreshRequestedAt"])
+    }
+
+    @Test
+    fun `telemetry repository detects motion, steps, and GPS speed transitions`() {
+        assertEquals(ActivityType.STILL, TelemetryRepository.evaluateActivity(0f, recentlyStepped = false, recentlyMoved = false, stepCount = 0).type)
+        assertEquals(ActivityType.TILTING, TelemetryRepository.evaluateActivity(0f, recentlyStepped = false, recentlyMoved = true, stepCount = 0).type)
+        val walking = TelemetryRepository.evaluateActivity(0f, recentlyStepped = true, recentlyMoved = true, stepCount = 12)
+        assertEquals(ActivityType.WALKING, walking.type)
+        assertEquals(12, walking.stepCount)
+        assertEquals(ActivityType.IN_VEHICLE, TelemetryRepository.evaluateActivity(10f, recentlyStepped = false, recentlyMoved = false, stepCount = 12).type)
     }
 }

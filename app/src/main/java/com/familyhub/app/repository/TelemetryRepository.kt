@@ -61,17 +61,56 @@ class TelemetryRepository @Inject constructor(
             isKeyguardLocked: Boolean,
             @Suppress("UNUSED_PARAMETER") isDeviceLocked: Boolean = false
         ): Boolean = !isScreenOn || isKeyguardLocked
+
+        fun evaluateActivity(
+            speedMs: Float,
+            recentlyStepped: Boolean,
+            recentlyMoved: Boolean,
+            stepCount: Int
+        ): ActivityData {
+            val speedKmh = (speedMs * 3.6f).coerceAtLeast(0f)
+            val type = when {
+                speedKmh > 25f -> ActivityType.IN_VEHICLE
+                speedKmh > 9f  -> ActivityType.ON_BICYCLE
+                speedKmh > 5f  -> ActivityType.RUNNING
+                speedKmh > 0.5f || recentlyStepped -> ActivityType.WALKING
+                recentlyMoved -> ActivityType.TILTING
+                else -> ActivityType.STILL
+            }
+            val confidence = when (type) {
+                ActivityType.STILL -> 95
+                ActivityType.WALKING -> if (recentlyStepped) 90 else 86
+                ActivityType.TILTING -> 82
+                ActivityType.IN_VEHICLE -> 92
+                else -> 80
+            }
+            return ActivityData(
+                type = type,
+                confidence = confidence,
+                speedKmh = speedKmh,
+                stepCount = stepCount
+            )
+        }
     }
 
     @Volatile
     private var lastStepTimestampMs: Long = 0L
 
     @Volatile
+    private var lastMotionTimestampMs: Long = 0L
+
+    @Volatile
     private var sessionStepCount: Int = 0
 
     fun recordStepDetected() {
-        lastStepTimestampMs = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        lastStepTimestampMs = now
+        lastMotionTimestampMs = now
         sessionStepCount += 1
+    }
+
+    fun recordMovementDetected(now: Long = System.currentTimeMillis()) {
+        lastMotionTimestampMs = now
     }
 
     // ── Battery ───────────────────────────────────────────────────────────────
@@ -208,31 +247,11 @@ class TelemetryRepository @Inject constructor(
     // ── Activity ──────────────────────────────────────────────────────────────
     fun getActivityStatus(lastLocation: LocationData?): ActivityData {
         return try {
+            val now = System.currentTimeMillis()
             val speedMs = lastLocation?.speed ?: 0f
-            val speedKmh = speedMs * 3.6f
-            val recentlyStepped = (System.currentTimeMillis() - lastStepTimestampMs) <= RECENT_MOTION_WINDOW_MS
-
-            val type = when {
-                speedKmh > 25f -> ActivityType.IN_VEHICLE
-                speedKmh > 9f  -> ActivityType.ON_BICYCLE
-                speedKmh > 5f  -> ActivityType.RUNNING
-                speedKmh > 0.5f || recentlyStepped -> ActivityType.WALKING
-                else -> ActivityType.STILL
-            }
-
-            val confidence = when (type) {
-                ActivityType.STILL -> 95
-                ActivityType.WALKING -> if (recentlyStepped) 90 else 86
-                ActivityType.IN_VEHICLE -> 92
-                else -> 80
-            }
-
-            ActivityData(
-                type = type,
-                confidence = confidence,
-                speedKmh = speedKmh,
-                stepCount = sessionStepCount
-            )
+            val recentlyStepped = (now - lastStepTimestampMs) <= RECENT_MOTION_WINDOW_MS
+            val recentlyMoved = (now - lastMotionTimestampMs) <= RECENT_MOTION_WINDOW_MS
+            evaluateActivity(speedMs, recentlyStepped, recentlyMoved, sessionStepCount)
         } catch (e: Throwable) {
             Log.e(TAG, "Error evaluating activity status", e)
             ActivityData(type = ActivityType.STILL, confidence = 95, speedKmh = 0f, stepCount = sessionStepCount)

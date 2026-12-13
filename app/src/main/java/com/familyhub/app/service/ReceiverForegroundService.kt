@@ -22,6 +22,7 @@ import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.familyhub.app.data.local.AppPreferences
+import com.familyhub.app.data.model.ActivityData
 import com.familyhub.app.data.model.BatteryData
 import com.familyhub.app.data.model.CloudUser
 import com.familyhub.app.data.model.DeviceStateData
@@ -78,6 +79,7 @@ class ReceiverForegroundService : Service() {
     private var watchdogJob: Job? = null
     private var eventPushJob: Job? = null
     private var unlockFollowupJob: Job? = null
+    private var watchedTelemetryJob: Job? = null
 
     private var userDocListener: ListenerRegistration? = null
     private var watchSignalListener: ListenerRegistration? = null
@@ -94,6 +96,8 @@ class ReceiverForegroundService : Service() {
 
     private var lastHandledRefreshAt: Long = 0L
     private var lastWeatherFetchAt: Long = 0L
+    private var lastLocationPushAt: Long = 0L
+    private var lastMotionRecordAt: Long = 0L
     private var cachedWeather: WeatherData? = null
     private var initialSnapshotPushedForPairs = false
 
@@ -101,10 +105,12 @@ class ReceiverForegroundService : Service() {
     private var lastPushedBattery: BatteryData? = null
     private var lastPushedSound: SoundModeData? = null
     private var lastPushedDevice: DeviceStateData? = null
+    private var lastPushedActivity: ActivityData? = null
 
     private var receiversRegistered = false
     private var networkCallbackRegistered = false
     private var stepSensorRegistered = false
+    private var motionSensorRegistered = false
 
     private val hardwareReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -144,8 +150,28 @@ class ReceiverForegroundService : Service() {
 
     private val stepListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent?) {
-            if (event?.sensor?.type == Sensor.TYPE_STEP_DETECTOR) {
-                telemetryRepo.recordStepDetected()
+            val sType = event?.sensor?.type ?: return
+            when (sType) {
+                Sensor.TYPE_STEP_DETECTOR -> {
+                    telemetryRepo.recordStepDetected()
+                    if (pairedMembers.isNotEmpty()) {
+                        scheduleHardwareTelemetryPush(400L, "STEP_DETECTED")
+                    }
+                }
+                Sensor.TYPE_LINEAR_ACCELERATION -> {
+                    val vals = event.values ?: return
+                    if (vals.size >= 3) {
+                        val mag = kotlin.math.sqrt(vals[0] * vals[0] + vals[1] * vals[1] + vals[2] * vals[2])
+                        val now = System.currentTimeMillis()
+                        if (mag > 1.8f && (now - lastMotionRecordAt) > 2_500L) {
+                            lastMotionRecordAt = now
+                            telemetryRepo.recordMovementDetected(now)
+                            if (pairedMembers.isNotEmpty()) {
+                                scheduleHardwareTelemetryPush(600L, "MOTION_DETECTED")
+                            }
+                        }
+                    }
+                }
             }
         }
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -173,7 +199,14 @@ class ReceiverForegroundService : Service() {
                 serviceScope.launch {
                     evaluateStreamingPolicy()
                     if (pairedMembers.isNotEmpty()) {
-                        pushHardwareTelemetryNow(reason = "MONITOR_RESUMED")
+                        val now = System.currentTimeMillis()
+                        if (locationRepo.lastResolvedLocation == null || (now - lastLocationPushAt) > 30_000L) {
+                            launch {
+                                pushFullSnapshot(fetchFreshGps = true, fetchWeather = true, reason = "MonitorResumed")
+                            }
+                        } else {
+                            pushHardwareTelemetryNow(reason = "MONITOR_RESUMED")
+                        }
                     }
                 }
             }
@@ -277,6 +310,8 @@ class ReceiverForegroundService : Service() {
     private suspend fun evaluateStreamingPolicy() {
         val phone = ownPhone
         if (phone.isBlank() || pairedMembers.isEmpty()) {
+            watchedTelemetryJob?.cancel()
+            watchedTelemetryJob = null
             if (locationRepo.isActive()) locationRepo.stopLocationUpdates()
             if (currentlyStreamingGps) {
                 currentlyStreamingGps = false
@@ -299,12 +334,22 @@ class ReceiverForegroundService : Service() {
                 locationRepo.startLocationUpdates(Long.MAX_VALUE, serviceScope)
                 RemoteLogger.action(phone, TAG, "LiveGpsStarted", mapOf("reason" to "WatcherViewingDashboard"))
             }
+            if (watchedTelemetryJob?.isActive != true) {
+                watchedTelemetryJob = serviceScope.launch {
+                    while (isActive) {
+                        delay(10_000L)
+                        pushHardwareTelemetryNow(reason = "WATCHER_LIVE_TICK", force = true)
+                    }
+                }
+            }
             if (!currentlyStreamingGps) {
                 currentlyStreamingGps = true
                 promoteToForeground(sharing = true)
                 firestoreSync.publishLiveFields(phone, mapOf("isStreamingLocation" to true))
             }
         } else {
+            watchedTelemetryJob?.cancel()
+            watchedTelemetryJob = null
             if (locationRepo.isActive()) {
                 locationRepo.stopLocationUpdates()
                 RemoteLogger.action(
@@ -358,6 +403,8 @@ class ReceiverForegroundService : Service() {
                 lastPushedBattery = battery ?: lastPushedBattery
                 lastPushedSound = sound ?: lastPushedSound
                 lastPushedDevice = device ?: lastPushedDevice
+                lastPushedActivity = activity ?: lastPushedActivity
+                lastLocationPushAt = System.currentTimeMillis()
 
                 firestoreSync.publishLiveFields(
                     phone,
@@ -419,6 +466,7 @@ class ReceiverForegroundService : Service() {
         var locOk = false
         if (loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
             val locActivity = runCatching { telemetryRepo.getActivityStatus(loc) }.getOrNull()
+            lastPushedActivity = locActivity ?: lastPushedActivity
             locOk = firestoreSync.publishLiveFields(
                 phone,
                 mapOf(
@@ -426,6 +474,7 @@ class ReceiverForegroundService : Service() {
                     "activity" to (locActivity ?: initialActivity)
                 )
             )
+            if (locOk) lastLocationPushAt = System.currentTimeMillis()
         } else {
             RemoteLogger.warn(
                 phone,
@@ -473,28 +522,33 @@ class ReceiverForegroundService : Service() {
         }
     }
 
-    private suspend fun pushHardwareTelemetryNow(reason: String) {
+    private suspend fun pushHardwareTelemetryNow(reason: String, force: Boolean = false) {
         val phone = ownPhone
         if (phone.isBlank() || pairedMembers.isEmpty()) return
 
         val battery = runCatching { telemetryRepo.getBatteryStatus() }.getOrNull()
         val sound = runCatching { telemetryRepo.getSoundMode() }.getOrNull()
         val device = runCatching { telemetryRepo.getDeviceState() }.getOrNull()
+        val lastLoc = locationRepo.lastResolvedLocation
+        val activity = runCatching { telemetryRepo.getActivityStatus(lastLoc) }.getOrNull()
 
         val batteryChanged = battery?.percentage != lastPushedBattery?.percentage ||
             battery?.isCharging != lastPushedBattery?.isCharging ||
             battery?.chargingType != lastPushedBattery?.chargingType
-        val changed = batteryChanged ||
+        val changed = force ||
+            batteryChanged ||
             sound != lastPushedSound ||
-            device != lastPushedDevice
+            device != lastPushedDevice ||
+            activity?.type != lastPushedActivity?.type ||
+            activity?.stepCount != lastPushedActivity?.stepCount
 
         if (!changed) return
 
         lastPushedBattery = battery
         lastPushedSound = sound
         lastPushedDevice = device
+        lastPushedActivity = activity
 
-        val activity = runCatching { telemetryRepo.getActivityStatus(null) }.getOrNull()
         firestoreSync.publishLiveFields(
             phone,
             mapOf(
@@ -504,21 +558,25 @@ class ReceiverForegroundService : Service() {
                 "activity" to activity
             )
         )
-        RemoteLogger.action(
-            phone,
-            TAG,
-            "HardwareStateChanged",
-            mapOf(
-                "trigger" to reason,
-                "soundMode" to sound?.mode?.name,
-                "volume" to sound?.volume,
-                "dnd" to sound?.doNotDisturb,
-                "isLocked" to device?.isLocked,
-                "isScreenOn" to device?.isScreenOn,
-                "battery" to battery?.percentage,
-                "charging" to battery?.isCharging
+        if (!force) {
+            RemoteLogger.action(
+                phone,
+                TAG,
+                "HardwareStateChanged",
+                mapOf(
+                    "trigger" to reason,
+                    "soundMode" to sound?.mode?.name,
+                    "volume" to sound?.volume,
+                    "dnd" to sound?.doNotDisturb,
+                    "isLocked" to device?.isLocked,
+                    "isScreenOn" to device?.isScreenOn,
+                    "activity" to activity?.type?.name,
+                    "steps" to activity?.stepCount,
+                    "battery" to battery?.percentage,
+                    "charging" to battery?.isCharging
+                )
             )
-        )
+        }
     }
 
     private fun ensureFallListening() {
@@ -568,13 +626,22 @@ class ReceiverForegroundService : Service() {
                 networkCallbackRegistered = true
             }
         }
-        if (!stepSensorRegistered) {
+        if (!stepSensorRegistered || !motionSensorRegistered) {
             runCatching {
                 val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-                val stepSensor = sm?.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
-                if (stepSensor != null) {
-                    sm.registerListener(stepListener, stepSensor, SensorManager.SENSOR_DELAY_NORMAL)
-                    stepSensorRegistered = true
+                if (!stepSensorRegistered) {
+                    val stepSensor = sm?.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
+                    if (stepSensor != null) {
+                        sm.registerListener(stepListener, stepSensor, SensorManager.SENSOR_DELAY_NORMAL)
+                        stepSensorRegistered = true
+                    }
+                }
+                if (!motionSensorRegistered) {
+                    val linAccel = sm?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+                    if (linAccel != null) {
+                        sm.registerListener(stepListener, linAccel, SensorManager.SENSOR_DELAY_NORMAL)
+                        motionSensorRegistered = true
+                    }
                 }
             }
         }
@@ -592,12 +659,13 @@ class ReceiverForegroundService : Service() {
             }
             networkCallbackRegistered = false
         }
-        if (stepSensorRegistered) {
+        if (stepSensorRegistered || motionSensorRegistered) {
             runCatching {
                 val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
                 sm?.unregisterListener(stepListener)
             }
             stepSensorRegistered = false
+            motionSensorRegistered = false
         }
     }
 
@@ -635,6 +703,7 @@ class ReceiverForegroundService : Service() {
         watchdogJob?.cancel()
         eventPushJob?.cancel()
         unlockFollowupJob?.cancel()
+        watchedTelemetryJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }

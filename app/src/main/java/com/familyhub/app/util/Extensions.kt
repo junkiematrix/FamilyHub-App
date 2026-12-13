@@ -16,33 +16,36 @@ import kotlin.math.sqrt
 /** Reverse geocode a lat/lon into a human-readable address string without blocking Main thread. */
 suspend fun reverseGeocode(context: Context, lat: Double, lng: Double): String = withContext(Dispatchers.IO) {
     if (lat == 0.0 && lng == 0.0) return@withContext ""
+    val fallbackCoords = "${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lng)}"
     try {
         val geocoder = Geocoder(context, Locale.getDefault())
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            withTimeoutOrNull(3_000L) {
+            withTimeoutOrNull(1_800L) {
                 suspendCancellableCoroutine { cont ->
                     geocoder.getFromLocation(lat, lng, 1) { addresses ->
                         val formatted = addresses.firstOrNull()?.let { addr ->
                             listOfNotNull(addr.subLocality, addr.thoroughfare, addr.locality, addr.adminArea)
                                 .distinct()
                                 .joinToString(", ")
-                                .ifBlank { "${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lng)}" }
-                        } ?: "${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lng)}"
+                                .ifBlank { fallbackCoords }
+                        } ?: fallbackCoords
                         if (cont.isActive) cont.resume(formatted)
                     }
                 }
-            } ?: "${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lng)}"
+            } ?: fallbackCoords
         } else {
-            @Suppress("DEPRECATION")
-            geocoder.getFromLocation(lat, lng, 1)?.firstOrNull()?.let { addr ->
-                listOfNotNull(addr.subLocality, addr.thoroughfare, addr.locality, addr.adminArea)
-                    .distinct()
-                    .joinToString(", ")
-                    .ifBlank { "${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lng)}" }
-            } ?: "${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lng)}"
+            withTimeoutOrNull(1_800L) {
+                @Suppress("DEPRECATION")
+                geocoder.getFromLocation(lat, lng, 1)?.firstOrNull()?.let { addr ->
+                    listOfNotNull(addr.subLocality, addr.thoroughfare, addr.locality, addr.adminArea)
+                        .distinct()
+                        .joinToString(", ")
+                        .ifBlank { fallbackCoords }
+                } ?: fallbackCoords
+            } ?: fallbackCoords
         }
     } catch (e: Exception) {
-        "${String.format(Locale.US, "%.4f", lat)}, ${String.format(Locale.US, "%.4f", lng)}"
+        fallbackCoords
     }
 }
 

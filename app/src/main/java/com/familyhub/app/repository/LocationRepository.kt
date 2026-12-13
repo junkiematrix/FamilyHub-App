@@ -5,13 +5,15 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
-import androidx.core.os.CancellationSignal
 import com.familyhub.app.data.local.AppPreferences
 import com.familyhub.app.data.model.LocationData
 import com.familyhub.app.data.remote.RemoteLogger
@@ -36,33 +38,43 @@ class LocationRepository @Inject constructor(
     private val prefs: AppPreferences
 ) {
     private val fusedClient = LocationServices.getFusedLocationProviderClient(context)
-    private val osExecutor = Executors.newSingleThreadExecutor()
+    private val osExecutor = Executors.newCachedThreadPool()
 
     private val _locationFlow = MutableSharedFlow<LocationData>(replay = 1)
     val locationFlow: SharedFlow<LocationData> = _locationFlow.asSharedFlow()
+
+    @Volatile
+    var lastResolvedLocation: LocationData? = null
+        private set
 
     private var locationJob: Job? = null
     private var timerJob: Job? = null
     private var previousFix: LocationData? = null
     val lifecycle = LocationLifecycle()
 
-    private val locationRequest = LocationRequest.Builder(
-        Priority.PRIORITY_HIGH_ACCURACY,
-        Constants.LOCATION_INTERVAL_MS
-    ).apply {
-        setMinUpdateIntervalMillis(Constants.LOCATION_FASTEST_MS)
-        setWaitForAccurateLocation(false)
-    }.build()
+    fun hasFineLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     fun hasLocationPermission(): Boolean {
-        val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        return hasFine || hasCoarse
+        return hasFineLocationPermission() || hasCoarse
     }
 
     fun isSystemLocationEnabled(): Boolean {
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return true
         return LocationManagerCompat.isLocationEnabled(lm)
+    }
+
+    private fun buildLocationRequest(): LocationRequest {
+        val priority = if (hasFineLocationPermission()) {
+            Priority.PRIORITY_HIGH_ACCURACY
+        } else {
+            Priority.PRIORITY_BALANCED_POWER_ACCURACY
+        }
+        return LocationRequest.Builder(priority, Constants.LOCATION_INTERVAL_MS).apply {
+            setMinUpdateIntervalMillis(Constants.LOCATION_FASTEST_MS)
+            setWaitForAccurateLocation(false)
+        }.build()
     }
 
     /**
@@ -81,20 +93,22 @@ class LocationRepository @Inject constructor(
 
         lifecycle.approveFor(durationMs)
 
-        // Emit an immediate best-effort fix right away so the watcher map doesn't wait indoors
+        // Emit an immediate best-effort fix right away so the watcher map updates within 1-3s indoors
         scope.launch {
             getCurrentAccurateLocation()?.let { immediateFix ->
                 _locationFlow.emit(immediateFix)
             }
         }
 
+        val request = buildLocationRequest()
+
         locationJob = scope.launch {
             var lastCallbackEmitAt = 0L
             val fallbackTicker = launch {
                 while (isActive) {
-                    delay(Constants.LOCATION_INTERVAL_MS)
+                    delay(10_000L)
                     val now = System.currentTimeMillis()
-                    if (now - lastCallbackEmitAt >= Constants.LOCATION_INTERVAL_MS - 1_000L) {
+                    if (now - lastCallbackEmitAt >= 9_500L) {
                         getCurrentAccurateLocation()?.let { fix ->
                             lastCallbackEmitAt = System.currentTimeMillis()
                             _locationFlow.emit(fix)
@@ -114,7 +128,7 @@ class LocationRepository @Inject constructor(
 
                     try {
                         fusedClient.requestLocationUpdates(
-                            locationRequest,
+                            request,
                             callback,
                             Looper.getMainLooper()
                         )
@@ -181,6 +195,7 @@ class LocationRepository @Inject constructor(
             address   = address
         )
         previousFix = data
+        lastResolvedLocation = data
         return data
     }
 
@@ -195,101 +210,141 @@ class LocationRepository @Inject constructor(
     fun isActive(): Boolean = locationJob?.isActive == true
 
     /**
-     * Multi-tier fresh fix:
-     * 1. Play Services Fused High Accuracy (3s)
-     * 2. Play Services Fused Balanced Wi-Fi/Cell (3.5s)
-     * 3. Native Android LocationManager (Fused / Network / GPS) (3.5s)
-     * 4. Fused + OS last known location + DataStore cached fix
+     * Fast parallel fresh fix (~4.5s max total):
+     * Races Fused High Accuracy, Fused Balanced (Wi-Fi/Cell), and Native LocationManager
+     * providers concurrently and returns the first valid non-zero fix, falling back to
+     * freshest lastKnownLocation or cached coordinates.
      */
     @SuppressLint("MissingPermission")
-    suspend fun getCurrentAccurateLocation(): LocationData? {
+    suspend fun getCurrentAccurateLocation(): LocationData? = coroutineScope {
         if (!hasLocationPermission()) {
             RemoteLogger.warn(tag = "LocationRepo", message = "Location read skipped: permission denied")
-            return null
+            return@coroutineScope null
         }
 
-        // 1. Play Services Fused High Accuracy
-        val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val winner = CompletableDeferred<Location?>()
+        val hasFine = hasFineLocationPermission()
+
+        val raceJobs = mutableListOf<Job>()
+
         if (hasFine) {
-            val cts1 = CancellationTokenSource()
-            val highFix = try {
-                withTimeoutOrNull(3_000L) {
-                    fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts1.token).await()
+            raceJobs += launch(Dispatchers.IO) {
+                val cts = CancellationTokenSource()
+                try {
+                    val loc = withTimeoutOrNull(4_200L) {
+                        fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token).await()
+                    }
+                    if (loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
+                        winner.complete(loc)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    cts.cancel()
                 }
-            } catch (e: Exception) {
-                null
+            }
+        }
+
+        raceJobs += launch(Dispatchers.IO) {
+            val cts = CancellationTokenSource()
+            try {
+                val loc = withTimeoutOrNull(4_200L) {
+                    fusedClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, cts.token).await()
+                }
+                if (loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
+                    winner.complete(loc)
+                }
+            } catch (_: Exception) {
             } finally {
-                cts1.cancel()
-            }
-            if (highFix != null && (highFix.latitude != 0.0 || highFix.longitude != 0.0)) {
-                val data = buildLocationData(highFix)
-                prefs.setLastKnownLocation(highFix.latitude.toFloat(), highFix.longitude.toFloat())
-                return data
+                cts.cancel()
             }
         }
 
-        // 2. Play Services Fused Balanced (fast indoor Wi-Fi / cell fix)
-        val cts2 = CancellationTokenSource()
-        val balancedFix = try {
-            withTimeoutOrNull(3_500L) {
-                fusedClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, cts2.token).await()
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (lm != null && LocationManagerCompat.isLocationEnabled(lm)) {
+            val osProviders = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+                add(LocationManager.NETWORK_PROVIDER)
+                if (hasFine) add(LocationManager.GPS_PROVIDER)
+            }.filter { runCatching { lm.isProviderEnabled(it) }.getOrDefault(false) }
+
+            for (provider in osProviders) {
+                raceJobs += launch(Dispatchers.IO) {
+                    val loc = requestSingleOsLocation(lm, provider, 4_200L)
+                    if (loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
+                        winner.complete(loc)
+                    }
+                }
             }
-        } catch (e: Exception) {
-            null
-        } finally {
-            cts2.cancel()
-        }
-        if (balancedFix != null && (balancedFix.latitude != 0.0 || balancedFix.longitude != 0.0)) {
-            val data = buildLocationData(balancedFix)
-            prefs.setLastKnownLocation(balancedFix.latitude.toFloat(), balancedFix.longitude.toFloat())
-            return data
+        } else if (lm != null && !LocationManagerCompat.isLocationEnabled(lm)) {
+            RemoteLogger.warn(tag = "LocationRepo", message = "System Location toggle is OFF on this device")
         }
 
-        // 3. Native OS LocationManager single current fix (Network / Fused / GPS)
-        val osFix = fetchNativeOsCurrentLocation()
-        if (osFix != null && (osFix.latitude != 0.0 || osFix.longitude != 0.0)) {
-            val data = buildLocationData(osFix)
-            prefs.setLastKnownLocation(osFix.latitude.toFloat(), osFix.longitude.toFloat())
-            return data
+        // Wait for all racing jobs to either complete winner or finish
+        raceJobs += launch(Dispatchers.IO) {
+            delay(4_500L)
+            winner.complete(null)
+        }
+        val racedLoc = winner.await()
+        raceJobs.forEach { it.cancel() }
+
+        if (racedLoc != null && (racedLoc.latitude != 0.0 || racedLoc.longitude != 0.0)) {
+            val data = buildLocationData(racedLoc)
+            prefs.setLastKnownLocation(racedLoc.latitude.toFloat(), racedLoc.longitude.toFloat())
+            return@coroutineScope data
         }
 
-        // 4. Last known fixes across Play Services, OS LocationManager, and DataStore cache
-        return getLastKnownLocation()
+        return@coroutineScope getLastKnownLocation()
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun fetchNativeOsCurrentLocation(): Location? {
-        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
-        if (!LocationManagerCompat.isLocationEnabled(lm)) {
-            RemoteLogger.warn(tag = "LocationRepo", message = "System Location toggle is OFF on this device")
-            return null
-        }
-        val providers = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
-            add(LocationManager.NETWORK_PROVIDER)
-            add(LocationManager.GPS_PROVIDER)
-        }.filter { runCatching { lm.isProviderEnabled(it) }.getOrDefault(false) }
-
-        for (provider in providers) {
+    private suspend fun requestSingleOsLocation(
+        lm: LocationManager,
+        provider: String,
+        timeoutMs: Long
+    ): Location? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val signal = CancellationSignal()
-            val loc = try {
-                withTimeoutOrNull(3_500L) {
-                    suspendCancellableCoroutine<Location?> { cont ->
-                        LocationManagerCompat.getCurrentLocation(lm, provider, signal, osExecutor) { result ->
+            return try {
+                withTimeoutOrNull(timeoutMs) {
+                    suspendCancellableCoroutine { cont ->
+                        lm.getCurrentLocation(provider, signal, osExecutor) { result ->
                             if (cont.isActive) cont.resume(result)
                         }
+                        cont.invokeOnCancellation { runCatching { signal.cancel() } }
                     }
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 null
             } finally {
                 runCatching { signal.cancel() }
             }
-            if (loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
-                return loc
+        } else {
+            return try {
+                withTimeoutOrNull(timeoutMs) {
+                    suspendCancellableCoroutine { cont ->
+                        val listener = object : LocationListener {
+                            override fun onLocationChanged(location: Location) {
+                                runCatching { lm.removeUpdates(this) }
+                                if (cont.isActive) cont.resume(location)
+                            }
+                            @Deprecated("Deprecated in Java")
+                            override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
+                            override fun onProviderEnabled(p: String) {}
+                            override fun onProviderDisabled(p: String) {}
+                        }
+                        try {
+                            @Suppress("DEPRECATION")
+                            lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+                            cont.invokeOnCancellation { runCatching { lm.removeUpdates(listener) } }
+                        } catch (_: Exception) {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                null
             }
         }
-        return null
     }
 
     /** One-shot: get the freshest last known location across Fused, OS providers, and DataStore. */
@@ -298,40 +353,41 @@ class LocationRepository @Inject constructor(
         if (!hasLocationPermission()) return null
 
         val fusedLast = runCatching {
-            withTimeoutOrNull(2_500L) { fusedClient.lastLocation.await() }
+            withTimeoutOrNull(2_000L) { fusedClient.lastLocation.await() }
         }.getOrNull()
-        if (fusedLast != null && (fusedLast.latitude != 0.0 || fusedLast.longitude != 0.0)) {
-            return buildLocationData(fusedLast)
-        }
 
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        if (lm != null) {
-            val providers = listOfNotNull(
+        val osCandidates = if (lm != null) {
+            listOfNotNull(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) LocationManager.FUSED_PROVIDER else null,
                 LocationManager.GPS_PROVIDER,
                 LocationManager.NETWORK_PROVIDER,
                 LocationManager.PASSIVE_PROVIDER
-            )
-            val bestOs = providers.mapNotNull { provider ->
+            ).mapNotNull { provider ->
                 runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
-            }.filter { it.latitude != 0.0 || it.longitude != 0.0 }
-                .maxByOrNull { it.time }
-
-            if (bestOs != null) {
-                prefs.setLastKnownLocation(bestOs.latitude.toFloat(), bestOs.longitude.toFloat())
-                return buildLocationData(bestOs)
             }
+        } else emptyList()
+
+        val freshest = (listOfNotNull(fusedLast) + osCandidates)
+            .filter { it.latitude != 0.0 || it.longitude != 0.0 }
+            .maxByOrNull { it.time }
+
+        if (freshest != null) {
+            prefs.setLastKnownLocation(freshest.latitude.toFloat(), freshest.longitude.toFloat())
+            return buildLocationData(freshest)
         }
 
         val cached = runCatching { prefs.lastKnownLocation.first() }.getOrNull()
         if (cached != null && (cached.first != 0f || cached.second != 0f)) {
             val address = reverseGeocode(context, cached.first.toDouble(), cached.second.toDouble())
-            return LocationData(
+            val data = LocationData(
                 latitude = cached.first.toDouble(),
                 longitude = cached.second.toDouble(),
                 accuracy = 50f,
                 address = address
             )
+            lastResolvedLocation = data
+            return data
         }
         return null
     }

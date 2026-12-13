@@ -8,6 +8,8 @@ import com.familyhub.app.data.model.*
 import com.familyhub.app.data.remote.FirestoreSessionManager
 import com.familyhub.app.data.remote.RemoteLogger
 import com.familyhub.app.domain.TelemetryGate
+import com.familyhub.app.repository.LocationRepository
+import com.familyhub.app.repository.TelemetryRepository
 import com.familyhub.app.repository.WeatherRepository
 import com.familyhub.app.util.ContactsHelper
 import com.google.firebase.firestore.ListenerRegistration
@@ -31,7 +33,8 @@ data class DashboardUiState(
     val fallEvent: FallEvent?           = null,
     val fallbackWeather: WeatherData?   = null,
     val statusMessage: String?          = null,
-    val errorMessage: String?           = null
+    val errorMessage: String?           = null,
+    val ownLocationIssue: String?       = null
 ) {
     val selectedMember: PairedMemberLive?
         get() = pairedMembers.firstOrNull { it.normalizedPhone == selectedMemberPhone }
@@ -43,6 +46,8 @@ class DashboardViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val prefs: AppPreferences,
     private val weatherRepo: WeatherRepository,
+    private val locationRepo: LocationRepository,
+    private val telemetryRepo: TelemetryRepository,
     private val firestoreSync: FirestoreSessionManager
 ) : ViewModel() {
 
@@ -64,6 +69,9 @@ class DashboardViewModel @Inject constructor(
     private var isWatcherActive = false
     private var activeHeartbeatTarget = ""
     private var heartbeatJob: Job? = null
+    private var ownPublisherJob: Job? = null
+    private var cachedOwnWeather: WeatherData? = null
+    private var lastOwnWeatherAt: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -236,6 +244,17 @@ class DashboardViewModel @Inject constructor(
         }
     }
 
+    fun refreshOwnLocationStatus() {
+        val issue = when {
+            !locationRepo.hasLocationPermission() ->
+                "Location permission missing — tap to grant so your paired family sees your location & weather."
+            !locationRepo.isSystemLocationEnabled() ->
+                "Device Location (GPS) is OFF — tap to turn on Location for live tracking & weather."
+            else -> null
+        }
+        _uiState.update { it.copy(ownLocationIssue = issue) }
+    }
+
     fun setWatcherActive(active: Boolean) {
         val currentTarget = _uiState.value.selectedMember?.normalizedPhone.orEmpty()
         if (isWatcherActive == active &&
@@ -245,11 +264,15 @@ class DashboardViewModel @Inject constructor(
         isWatcherActive = active
         val own = _uiState.value.ownPhone
         if (active) {
+            refreshOwnLocationStatus()
             restartHeartbeatForSelected()
+            startOwnForegroundPublisher()
             RemoteLogger.action(own, "Dashboard", "WatcherEnteredDashboard", mapOf("target" to _uiState.value.selectedMemberPhone))
         } else {
             heartbeatJob?.cancel()
             heartbeatJob = null
+            ownPublisherJob?.cancel()
+            ownPublisherJob = null
             val targetToClear = activeHeartbeatTarget
             activeHeartbeatTarget = ""
             if (targetToClear.isNotBlank() && own.isNotBlank()) {
@@ -259,6 +282,53 @@ class DashboardViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    private fun startOwnForegroundPublisher() {
+        ownPublisherJob?.cancel()
+        val own = _uiState.value.ownPhone
+        if (!isWatcherActive || own.isBlank() || pairedPhoneOrder.isEmpty()) return
+        ownPublisherJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive && isWatcherActive) {
+                publishOwnSnapshotFromForeground(own)
+                delay(12_000L)
+            }
+        }
+    }
+
+    private suspend fun publishOwnSnapshotFromForeground(ownPhone: String) {
+        refreshOwnLocationStatus()
+        val profile = runCatching { prefs.userProfile.first() }.getOrNull()
+        val installId = runCatching { prefs.getOrCreateInstallId() }.getOrDefault("")
+        val loc = locationRepo.getCurrentAccurateLocation()
+        val battery = runCatching { telemetryRepo.getBatteryStatus() }.getOrNull()
+        val sound = runCatching { telemetryRepo.getSoundMode() }.getOrNull()
+        val device = runCatching { telemetryRepo.getDeviceState() }.getOrNull()
+        val activity = runCatching { telemetryRepo.getActivityStatus(loc) }.getOrNull()
+
+        val now = System.currentTimeMillis()
+        if (loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0) &&
+            (cachedOwnWeather == null || (now - lastOwnWeatherAt) > 10 * 60_000L)
+        ) {
+            weatherRepo.getWeather(loc.latitude, loc.longitude)?.let {
+                cachedOwnWeather = it
+                lastOwnWeatherAt = now
+            }
+        }
+
+        val fields = mutableMapOf<String, Any?>(
+            "name" to (profile?.name?.ifBlank { "Family Member" } ?: "Family Member"),
+            "installId" to installId,
+            "battery" to battery,
+            "soundMode" to sound,
+            "deviceState" to device,
+            "activity" to activity
+        )
+        if (loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
+            fields["location"] = loc
+        }
+        cachedOwnWeather?.let { fields["weather"] = it }
+        firestoreSync.publishLiveFields(ownPhone, fields)
     }
 
     private fun restartHeartbeatForSelected() {
@@ -283,6 +353,9 @@ class DashboardViewModel @Inject constructor(
                 first = false
                 delay(15_000L)
             }
+        }
+        if (ownPublisherJob?.isActive != true) {
+            startOwnForegroundPublisher()
         }
     }
 
@@ -414,6 +487,7 @@ class DashboardViewModel @Inject constructor(
     override fun onCleared() {
         super.onCleared()
         setWatcherActive(false)
+        ownPublisherJob?.cancel()
         userDocReg?.remove()
         clearAllLiveListeners()
     }

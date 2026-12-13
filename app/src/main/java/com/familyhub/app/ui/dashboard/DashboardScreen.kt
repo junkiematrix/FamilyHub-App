@@ -3,6 +3,8 @@ package com.familyhub.app.ui.dashboard
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
@@ -221,6 +223,49 @@ fun DashboardScreen(
                                 modifier = Modifier.size(42.dp)
                             ) {
                                 Icon(Icons.Filled.LinkOff, contentDescription = "Stop Tracking & Sharing", modifier = Modifier.size(20.dp))
+                            }
+                        }
+                    }
+
+                    // ── Local Location/GPS Warning Banner ─────────────────────────────
+                    state.ownLocationIssue?.let { issue ->
+                        item {
+                            Surface(
+                                onClick = {
+                                    val isSystemOff = issue.contains("GPS", ignoreCase = true)
+                                    val intent = if (isSystemOff) {
+                                        Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                                    } else {
+                                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                            data = Uri.fromParts("package", context.packageName, null)
+                                        }
+                                    }.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                                    runCatching { context.startActivity(intent) }
+                                },
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.LocationOff,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = issue,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
                         }
                     }
