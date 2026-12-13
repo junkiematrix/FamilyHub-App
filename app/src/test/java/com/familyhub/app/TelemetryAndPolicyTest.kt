@@ -1,8 +1,13 @@
 package com.familyhub.app
 
 import android.media.AudioManager
+import com.familyhub.app.data.model.BatteryData
+import com.familyhub.app.data.model.ChargingType
 import com.familyhub.app.data.model.CloudUser
+import com.familyhub.app.data.model.DeviceStateData
+import com.familyhub.app.data.model.LocationData
 import com.familyhub.app.data.model.SoundMode
+import com.familyhub.app.data.remote.FirestoreSessionManager
 import com.familyhub.app.data.remote.RemoteLogger
 import com.familyhub.app.domain.LocationLifecycle
 import com.familyhub.app.repository.AppUpdateRepository
@@ -71,11 +76,11 @@ class TelemetryAndPolicyTest {
     }
 
     @Test
-    fun `device lock state is unlocked only when screen on and no keyguard or device lock`() {
+    fun `device lock state is locked only when screen off or lockscreen showing`() {
         assertFalse(TelemetryRepository.evaluateDeviceLockState(isScreenOn = true, isKeyguardLocked = false, isDeviceLocked = false))
+        assertFalse(TelemetryRepository.evaluateDeviceLockState(isScreenOn = true, isKeyguardLocked = false, isDeviceLocked = true))
         assertTrue(TelemetryRepository.evaluateDeviceLockState(isScreenOn = false, isKeyguardLocked = false, isDeviceLocked = false))
         assertTrue(TelemetryRepository.evaluateDeviceLockState(isScreenOn = true, isKeyguardLocked = true, isDeviceLocked = false))
-        assertTrue(TelemetryRepository.evaluateDeviceLockState(isScreenOn = true, isKeyguardLocked = false, isDeviceLocked = true))
     }
 
     @Test
@@ -196,5 +201,48 @@ class TelemetryAndPolicyTest {
         assertEquals("FamilyHub-v1.0.3.apk", parsed.assetName)
         assertEquals(24_000_000L, parsed.assetSizeBytes)
         assertEquals("https://github.com/junkiematrix/FamilyHub-App/releases/download/v1.0.3/FamilyHub-v1.0.3.apk", parsed.downloadUrl)
+    }
+
+    @Test
+    fun `live status codec preserves unlocked booleans, location, and nested watch signals`() {
+        val rawMap = FirestoreSessionManager.toFirestoreLiveMap(
+            fields = mapOf(
+                "name" to "Siva",
+                "isStreamingLocation" to true,
+                "location" to LocationData(latitude = 12.9716, longitude = 77.5946, accuracy = 8.5f, address = "Bengaluru"),
+                "battery" to BatteryData(percentage = 82, isCharging = true, chargingType = ChargingType.USB),
+                "deviceState" to DeviceStateData(isLocked = false, isScreenOn = true, wifiConnected = true, wifiSsid = "HomeWifi")
+            ),
+            normPhone = "8547871929",
+            now = 1_700_000_000_000L
+        )
+        val parsed = FirestoreSessionManager.parseLiveDeviceStatus(rawMap)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.isStreamingLocation)
+        assertNotNull(parsed.location)
+        assertEquals(12.9716, parsed.location!!.latitude, 0.0001)
+        assertEquals(77.5946, parsed.location!!.longitude, 0.0001)
+        assertEquals("Bengaluru", parsed.location!!.address)
+        assertEquals(true, parsed.battery?.isCharging)
+        assertEquals(false, parsed.deviceState?.isLocked)
+        assertEquals(true, parsed.deviceState?.isScreenOn)
+
+        // Legacy key compatibility (`locked` / `charging` / `screenOn`)
+        val legacyParsed = FirestoreSessionManager.parseLiveDeviceStatus(
+            mapOf(
+                "phoneNumber" to "8547871929",
+                "deviceState" to mapOf("locked" to false, "screenOn" to true, "wifiConnected" to true)
+            )
+        )
+        assertEquals(false, legacyParsed?.deviceState?.isLocked)
+
+        // Watch signal uses nested `watchers` map (not dotted `watchers.<phone>` key)
+        val heartbeat = FirestoreSessionManager.buildWatchHeartbeatPayload("8111854510", "8547871929", 5000L, active = true, requestRefresh = true)
+        assertFalse(heartbeat.containsKey("watchers.8547871929"))
+        assertEquals("8111854510", heartbeat["targetPhone"])
+        @Suppress("UNCHECKED_CAST")
+        val watchers = heartbeat["watchers"] as Map<String, Long>
+        assertEquals(5000L, watchers["8547871929"])
+        assertEquals(5000L, heartbeat["refreshRequestedAt"])
     }
 }

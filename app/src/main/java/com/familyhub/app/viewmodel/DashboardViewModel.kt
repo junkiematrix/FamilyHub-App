@@ -225,7 +225,11 @@ class DashboardViewModel @Inject constructor(
     }
 
     fun setWatcherActive(active: Boolean) {
-        if (isWatcherActive == active && (active == (heartbeatJob?.isActive == true))) return
+        val currentTarget = _uiState.value.selectedMember?.normalizedPhone.orEmpty()
+        if (isWatcherActive == active &&
+            active == (heartbeatJob?.isActive == true) &&
+            (!active || activeHeartbeatTarget == currentTarget)
+        ) return
         isWatcherActive = active
         val own = _uiState.value.ownPhone
         if (active) {

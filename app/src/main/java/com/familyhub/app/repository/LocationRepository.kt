@@ -64,38 +64,63 @@ class LocationRepository @Inject constructor(
 
         lifecycle.approveFor(durationMs)
 
+        // Emit an immediate best-effort fix right away so the watcher map doesn't stay empty indoors
+        scope.launch {
+            getCurrentAccurateLocation()?.let { immediateFix ->
+                _locationFlow.emit(immediateFix)
+            }
+        }
+
         locationJob = scope.launch {
-            callbackFlow {
-                val callback = object : LocationCallback() {
-                    override fun onLocationResult(result: LocationResult) {
-                        result.lastLocation?.let { loc ->
-                            trySend(loc)
+            var lastCallbackEmitAt = 0L
+            val fallbackTicker = launch {
+                while (isActive) {
+                    delay(Constants.LOCATION_INTERVAL_MS)
+                    val now = System.currentTimeMillis()
+                    if (now - lastCallbackEmitAt >= Constants.LOCATION_INTERVAL_MS - 1_000L) {
+                        getCurrentAccurateLocation()?.let { fix ->
+                            lastCallbackEmitAt = System.currentTimeMillis()
+                            _locationFlow.emit(fix)
                         }
                     }
                 }
+            }
+            try {
+                callbackFlow {
+                    val callback = object : LocationCallback() {
+                        override fun onLocationResult(result: LocationResult) {
+                            result.lastLocation?.let { loc ->
+                                trySend(loc)
+                            }
+                        }
+                    }
 
-                try {
-                    fusedClient.requestLocationUpdates(
-                        locationRequest,
-                        callback,
-                        Looper.getMainLooper()
-                    )
-                } catch (e: SecurityException) {
-                    Log.e("LocationRepository", "SecurityException requesting location updates", e)
-                }
-
-                awaitClose {
                     try {
-                        fusedClient.removeLocationUpdates(callback)
-                    } catch (ignored: Throwable) {}
+                        fusedClient.requestLocationUpdates(
+                            locationRequest,
+                            callback,
+                            Looper.getMainLooper()
+                        )
+                    } catch (e: SecurityException) {
+                        Log.e("LocationRepository", "SecurityException requesting location updates", e)
+                    }
+
+                    awaitClose {
+                        try {
+                            fusedClient.removeLocationUpdates(callback)
+                        } catch (ignored: Throwable) {}
+                    }
+                }.collect { location ->
+                    lastCallbackEmitAt = System.currentTimeMillis()
+                    val data = buildLocationData(location)
+                    _locationFlow.emit(data)
+                    prefs.setLastKnownLocation(
+                        location.latitude.toFloat(),
+                        location.longitude.toFloat()
+                    )
                 }
-            }.collect { location ->
-                val data = buildLocationData(location)
-                _locationFlow.emit(data)
-                prefs.setLastKnownLocation(
-                    location.latitude.toFloat(),
-                    location.longitude.toFloat()
-                )
+            } finally {
+                fallbackTicker.cancel()
             }
         }
 
@@ -149,28 +174,47 @@ class LocationRepository @Inject constructor(
 
     fun isActive(): Boolean = locationJob?.isActive == true
 
-    /** One-shot fresh GPS fix with fallback to lastLocation. */
+    /** One-shot fresh fix: tries High Accuracy GPS, falls back to fast Wi-Fi/Cell Balanced fix, then lastLocation. */
     @SuppressLint("MissingPermission")
     suspend fun getCurrentAccurateLocation(): LocationData? {
         val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (!hasFine && !hasCoarse) return null
 
-        val cts = CancellationTokenSource()
-        val fresh = try {
-            withTimeoutOrNull(5_000L) {
-                fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token).await()
+        val priority = if (hasFine) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
+        val cts1 = CancellationTokenSource()
+        val highFix = try {
+            withTimeoutOrNull(3_500L) {
+                fusedClient.getCurrentLocation(priority, cts1.token).await()
             }
         } catch (e: Exception) {
             null
         } finally {
-            cts.cancel()
+            cts1.cancel()
         }
-        if (fresh != null) {
-            val data = buildLocationData(fresh)
-            prefs.setLastKnownLocation(fresh.latitude.toFloat(), fresh.longitude.toFloat())
+        if (highFix != null) {
+            val data = buildLocationData(highFix)
+            prefs.setLastKnownLocation(highFix.latitude.toFloat(), highFix.longitude.toFloat())
             return data
         }
+
+        // Fast indoor Wi-Fi / cell-tower fallback when GPS satellite fix times out indoors
+        val cts2 = CancellationTokenSource()
+        val balancedFix = try {
+            withTimeoutOrNull(4_000L) {
+                fusedClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, cts2.token).await()
+            }
+        } catch (e: Exception) {
+            null
+        } finally {
+            cts2.cancel()
+        }
+        if (balancedFix != null) {
+            val data = buildLocationData(balancedFix)
+            prefs.setLastKnownLocation(balancedFix.latitude.toFloat(), balancedFix.longitude.toFloat())
+            return data
+        }
+
         return getLastKnownLocation()
     }
 

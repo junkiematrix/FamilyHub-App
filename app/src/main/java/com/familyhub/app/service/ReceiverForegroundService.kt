@@ -77,6 +77,7 @@ class ReceiverForegroundService : Service() {
     private var fallJob: Job? = null
     private var watchdogJob: Job? = null
     private var eventPushJob: Job? = null
+    private var unlockFollowupJob: Job? = null
 
     private var userDocListener: ListenerRegistration? = null
     private var watchSignalListener: ListenerRegistration? = null
@@ -109,8 +110,25 @@ class ReceiverForegroundService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (pairedMembers.isEmpty()) return
             val action = intent?.action ?: return
-            val settleDelayMs = if (action in SETTLE_DELAY_ACTIONS) 350L else 600L
-            scheduleHardwareTelemetryPush(delayMs = settleDelayMs, reason = action)
+            when (action) {
+                Intent.ACTION_SCREEN_ON -> {
+                    scheduleHardwareTelemetryPush(delayMs = 300L, reason = action)
+                    // Follow up after biometric/face/swipe unlock settles
+                    unlockFollowupJob?.cancel()
+                    unlockFollowupJob = serviceScope.launch {
+                        delay(1_800L)
+                        pushHardwareTelemetryNow(reason = "SCREEN_ON_FOLLOWUP")
+                    }
+                }
+                Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_OFF -> {
+                    unlockFollowupJob?.cancel()
+                    scheduleHardwareTelemetryPush(delayMs = 150L, reason = action)
+                }
+                else -> {
+                    val settleDelayMs = if (action in SETTLE_DELAY_ACTIONS) 300L else 550L
+                    scheduleHardwareTelemetryPush(delayMs = settleDelayMs, reason = action)
+                }
+            }
         }
     }
 
@@ -152,7 +170,12 @@ class ReceiverForegroundService : Service() {
                 promoteToForeground(sharing = false)
             }
             else -> {
-                serviceScope.launch { evaluateStreamingPolicy() }
+                serviceScope.launch {
+                    evaluateStreamingPolicy()
+                    if (pairedMembers.isNotEmpty()) {
+                        pushHardwareTelemetryNow(reason = "MONITOR_RESUMED")
+                    }
+                }
             }
         }
         return START_STICKY
@@ -412,52 +435,56 @@ class ReceiverForegroundService : Service() {
         eventPushJob?.cancel()
         eventPushJob = serviceScope.launch {
             delay(delayMs)
-            val phone = ownPhone
-            if (phone.isBlank() || pairedMembers.isEmpty()) return@launch
-
-            val battery = runCatching { telemetryRepo.getBatteryStatus() }.getOrNull()
-            val sound = runCatching { telemetryRepo.getSoundMode() }.getOrNull()
-            val device = runCatching { telemetryRepo.getDeviceState() }.getOrNull()
-
-            val batteryChanged = battery?.percentage != lastPushedBattery?.percentage ||
-                battery?.isCharging != lastPushedBattery?.isCharging ||
-                battery?.chargingType != lastPushedBattery?.chargingType
-            val changed = batteryChanged ||
-                sound != lastPushedSound ||
-                device != lastPushedDevice
-
-            if (!changed) return@launch
-
-            lastPushedBattery = battery
-            lastPushedSound = sound
-            lastPushedDevice = device
-
-            val activity = runCatching { telemetryRepo.getActivityStatus(null) }.getOrNull()
-            firestoreSync.publishLiveFields(
-                phone,
-                mapOf(
-                    "battery" to battery,
-                    "soundMode" to sound,
-                    "deviceState" to device,
-                    "activity" to activity
-                )
-            )
-            RemoteLogger.action(
-                phone,
-                TAG,
-                "HardwareStateChanged",
-                mapOf(
-                    "trigger" to reason,
-                    "soundMode" to sound?.mode?.name,
-                    "volume" to sound?.volume,
-                    "dnd" to sound?.doNotDisturb,
-                    "isLocked" to device?.isLocked,
-                    "isScreenOn" to device?.isScreenOn,
-                    "battery" to battery?.percentage,
-                    "charging" to battery?.isCharging
-                )
-            )
+            pushHardwareTelemetryNow(reason)
         }
+    }
+
+    private suspend fun pushHardwareTelemetryNow(reason: String) {
+        val phone = ownPhone
+        if (phone.isBlank() || pairedMembers.isEmpty()) return
+
+        val battery = runCatching { telemetryRepo.getBatteryStatus() }.getOrNull()
+        val sound = runCatching { telemetryRepo.getSoundMode() }.getOrNull()
+        val device = runCatching { telemetryRepo.getDeviceState() }.getOrNull()
+
+        val batteryChanged = battery?.percentage != lastPushedBattery?.percentage ||
+            battery?.isCharging != lastPushedBattery?.isCharging ||
+            battery?.chargingType != lastPushedBattery?.chargingType
+        val changed = batteryChanged ||
+            sound != lastPushedSound ||
+            device != lastPushedDevice
+
+        if (!changed) return
+
+        lastPushedBattery = battery
+        lastPushedSound = sound
+        lastPushedDevice = device
+
+        val activity = runCatching { telemetryRepo.getActivityStatus(null) }.getOrNull()
+        firestoreSync.publishLiveFields(
+            phone,
+            mapOf(
+                "battery" to battery,
+                "soundMode" to sound,
+                "deviceState" to device,
+                "activity" to activity
+            )
+        )
+        RemoteLogger.action(
+            phone,
+            TAG,
+            "HardwareStateChanged",
+            mapOf(
+                "trigger" to reason,
+                "soundMode" to sound?.mode?.name,
+                "volume" to sound?.volume,
+                "dnd" to sound?.doNotDisturb,
+                "isLocked" to device?.isLocked,
+                "isScreenOn" to device?.isScreenOn,
+                "battery" to battery?.percentage,
+                "charging" to battery?.isCharging
+            )
+        )
     }
 
     private fun ensureFallListening() {
@@ -573,6 +600,7 @@ class ReceiverForegroundService : Service() {
         fallJob?.cancel()
         watchdogJob?.cancel()
         eventPushJob?.cancel()
+        unlockFollowupJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }

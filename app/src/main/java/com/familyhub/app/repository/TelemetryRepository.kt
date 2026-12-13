@@ -48,11 +48,19 @@ class TelemetryRepository @Inject constructor(
             )
         }
 
+        /**
+         * Phone lock state from a user perspective ("locked and away" vs "actively using"):
+         * - Screen off (`!isScreenOn`): Locked.
+         * - Screen on with lockscreen/keyguard still showing (`isKeyguardLocked`): Locked.
+         * - Screen on with keyguard dismissed (`!isKeyguardLocked`): Unlocked.
+         * `isDeviceLocked` is intentionally ignored when the keyguard is already dismissed
+         * because several OEM ROMs/Smart Lock states lag on `isDeviceLocked`.
+         */
         fun evaluateDeviceLockState(
             isScreenOn: Boolean,
             isKeyguardLocked: Boolean,
-            isDeviceLocked: Boolean
-        ): Boolean = !isScreenOn || isKeyguardLocked || isDeviceLocked
+            @Suppress("UNUSED_PARAMETER") isDeviceLocked: Boolean = false
+        ): Boolean = !isScreenOn || isKeyguardLocked
     }
 
     @Volatile

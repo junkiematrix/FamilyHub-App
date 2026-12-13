@@ -5,7 +5,7 @@ import android.content.Intent
 import android.net.Uri
 
 object ShareHelper {
-    const val DEFAULT_GITHUB_URL = "https://github.com/junkiematrix/FamilyHub-App/releases/download/v1.0.3/FamilyHub-v1.0.3.apk"
+    const val DEFAULT_GITHUB_URL = "https://github.com/junkiematrix/FamilyHub-App/releases/download/v1.0.4/FamilyHub-v1.0.4.apk"
 
     fun sendSmsInvite(
         context: Context,

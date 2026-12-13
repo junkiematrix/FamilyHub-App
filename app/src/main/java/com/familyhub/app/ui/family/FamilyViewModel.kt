@@ -10,6 +10,7 @@ import com.familyhub.app.data.model.CustomMemberProfile
 import com.familyhub.app.data.model.FamilyRequest
 import com.familyhub.app.data.remote.FirestoreSessionManager
 import com.familyhub.app.data.remote.RemoteLogger
+import com.familyhub.app.service.ReceiverForegroundService
 import com.familyhub.app.util.ContactsHelper
 import com.familyhub.app.util.NotificationHelper
 import com.familyhub.app.util.SimpleContact
@@ -263,6 +264,7 @@ class FamilyViewModel @Inject constructor(
             }
             val success = firestoreSync.sendPairRequest(ownPhone, ownName, installId, targetPhone)
             if (success) {
+                ReceiverForegroundService.startMonitoring(context)
                 pendingSentPhones.add(normTarget)
                 recomputeMatchedContacts()
                 _uiState.update {
@@ -287,6 +289,9 @@ class FamilyViewModel @Inject constructor(
 
         viewModelScope.launch {
             val success = firestoreSync.acceptPairRequest(ownPhone, requesterPhone)
+            if (success) {
+                ReceiverForegroundService.startMonitoring(context)
+            }
             _uiState.update {
                 if (success) {
                     it.copy(statusMessage = "Paired! Live location & telemetry are now active.")

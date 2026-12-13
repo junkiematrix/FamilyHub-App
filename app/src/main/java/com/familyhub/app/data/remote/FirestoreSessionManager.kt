@@ -1,10 +1,21 @@
 package com.familyhub.app.data.remote
 
 import android.util.Log
+import com.familyhub.app.data.model.ActivityData
+import com.familyhub.app.data.model.ActivityType
+import com.familyhub.app.data.model.BatteryData
+import com.familyhub.app.data.model.ChargingType
 import com.familyhub.app.data.model.CloudUser
+import com.familyhub.app.data.model.DeviceStateData
+import com.familyhub.app.data.model.FallEvent
 import com.familyhub.app.data.model.FamilyRequest
 import com.familyhub.app.data.model.LiveDeviceStatus
+import com.familyhub.app.data.model.LocationData
+import com.familyhub.app.data.model.SoundMode
+import com.familyhub.app.data.model.SoundModeData
 import com.familyhub.app.data.model.WatchSignal
+import com.familyhub.app.data.model.WeatherCondition
+import com.familyhub.app.data.model.WeatherData
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -37,6 +48,222 @@ class FirestoreSessionManager @Inject constructor() {
         private const val LIVE_STATUS_COLLECTION = "live_status"
         private const val WATCH_SIGNALS_COLLECTION = "watch_signals"
         private const val WRITE_TIMEOUT_MS = 6_000L
+
+        internal fun toFirestoreLiveMap(fields: Map<String, Any?>, normPhone: String, now: Long): Map<String, Any> {
+            val out = mutableMapOf<String, Any>()
+            for ((k, v) in fields) {
+                if (v == null) continue
+                when (k) {
+                    "name" -> out[k] = v.toString().trim().ifBlank { "Family Member" }.take(60)
+                    "location" -> if (v is LocationData) out[k] = locationToMap(v) else out[k] = v
+                    "battery" -> if (v is BatteryData) out[k] = batteryToMap(v) else out[k] = v
+                    "soundMode" -> if (v is SoundModeData) out[k] = soundModeToMap(v) else out[k] = v
+                    "deviceState" -> if (v is DeviceStateData) out[k] = deviceStateToMap(v) else out[k] = v
+                    "activity" -> if (v is ActivityData) out[k] = activityToMap(v) else out[k] = v
+                    "weather" -> if (v is WeatherData) out[k] = weatherToMap(v) else out[k] = v
+                    "fallAlert" -> if (v is FallEvent) out[k] = fallEventToMap(v) else out[k] = v
+                    else -> out[k] = v
+                }
+            }
+            out["phoneNumber"] = normPhone
+            out["updatedAt"] = now
+            return out
+        }
+
+        private fun locationToMap(loc: LocationData): Map<String, Any> = mapOf(
+            "latitude" to loc.latitude.coerceIn(-90.0, 90.0),
+            "longitude" to loc.longitude.coerceIn(-180.0, 180.0),
+            "accuracy" to loc.accuracy.coerceIn(0f, 100_000f).toDouble(),
+            "altitude" to loc.altitude.coerceIn(-1000.0, 100_000.0),
+            "speed" to loc.speed.coerceIn(0f, 2000f).toDouble(),
+            "timestamp" to loc.timestamp.coerceAtLeast(0L),
+            "address" to loc.address.take(300)
+        )
+
+        private fun batteryToMap(bat: BatteryData): Map<String, Any> = mapOf(
+            "percentage" to bat.percentage.coerceIn(0, 100),
+            "isCharging" to bat.isCharging,
+            "chargingType" to bat.chargingType.name,
+            "health" to bat.health.coerceIn(0, 1000),
+            "temperature" to bat.temperature.coerceIn(-50f, 150f).toDouble()
+        )
+
+        private fun soundModeToMap(snd: SoundModeData): Map<String, Any> = mapOf(
+            "mode" to snd.mode.name,
+            "volume" to snd.volume.coerceIn(0, 100),
+            "maxVolume" to snd.maxVolume.coerceIn(1, 100),
+            "doNotDisturb" to snd.doNotDisturb
+        )
+
+        private fun deviceStateToMap(dev: DeviceStateData): Map<String, Any> = mapOf(
+            "isLocked" to dev.isLocked,
+            "isScreenOn" to dev.isScreenOn,
+            "screenBrightness" to dev.screenBrightness.coerceIn(0, 65535),
+            "wifiConnected" to dev.wifiConnected,
+            "wifiSsid" to dev.wifiSsid.take(128)
+        )
+
+        private fun activityToMap(act: ActivityData): Map<String, Any> = mapOf(
+            "type" to act.type.name,
+            "confidence" to act.confidence.coerceIn(0, 100),
+            "speedKmh" to act.speedKmh.coerceIn(0f, 1000f).toDouble(),
+            "stepCount" to act.stepCount.coerceIn(0, 10_000_000)
+        )
+
+        private fun weatherToMap(w: WeatherData): Map<String, Any> = mapOf(
+            "temperature" to w.temperature.coerceIn(-100.0, 100.0),
+            "feelsLike" to w.feelsLike.coerceIn(-100.0, 100.0),
+            "humidity" to w.humidity.coerceIn(0, 100),
+            "condition" to w.condition.name,
+            "conditionDescription" to w.conditionDescription.take(120),
+            "windSpeed" to w.windSpeed.coerceIn(0.0, 500.0),
+            "localTime" to w.localTime.take(20),
+            "timezone" to w.timezone.take(64)
+        )
+
+        private fun fallEventToMap(f: FallEvent): Map<String, Any> = buildMap {
+            put("timestamp", f.timestamp.coerceAtLeast(0L))
+            put("peakAcceleration", f.peakAcceleration.coerceIn(0f, 1000f).toDouble())
+            put("isMockEvent", f.isMockEvent)
+            f.location?.let { put("location", locationToMap(it)) }
+        }
+
+        private fun asBoolDual(map: Map<*, *>, primaryKey: String, legacyKey: String, default: Boolean): Boolean {
+            val v = map[primaryKey] ?: map[legacyKey]
+            return (v as? Boolean) ?: default
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        internal fun parseLiveDeviceStatus(data: Map<String, Any?>?): LiveDeviceStatus? {
+            if (data == null) return null
+            val locMap = data["location"] as? Map<*, *>
+            val batMap = data["battery"] as? Map<*, *>
+            val sndMap = data["soundMode"] as? Map<*, *>
+            val devMap = data["deviceState"] as? Map<*, *>
+            val actMap = data["activity"] as? Map<*, *>
+            val wMap = data["weather"] as? Map<*, *>
+            val fallMap = data["fallAlert"] as? Map<*, *>
+
+            return LiveDeviceStatus(
+                phoneNumber = (data["phoneNumber"] as? String).orEmpty(),
+                name = (data["name"] as? String).orEmpty(),
+                installId = (data["installId"] as? String).orEmpty(),
+                isStreamingLocation = asBoolDual(data, "isStreamingLocation", "streamingLocation", false),
+                shareDurationMinutes = (data["shareDurationMinutes"] as? Number)?.toInt() ?: -1,
+                shareExpiresAt = (data["shareExpiresAt"] as? Number)?.toLong() ?: 0L,
+                location = parseLocationMap(locMap),
+                battery = batMap?.let {
+                    BatteryData(
+                        percentage = (it["percentage"] as? Number)?.toInt() ?: 0,
+                        isCharging = asBoolDual(it, "isCharging", "charging", false),
+                        chargingType = runCatching {
+                            ChargingType.valueOf((it["chargingType"] as? String).orEmpty())
+                        }.getOrDefault(ChargingType.NONE),
+                        health = (it["health"] as? Number)?.toInt() ?: 0,
+                        temperature = (it["temperature"] as? Number)?.toFloat() ?: 0f
+                    )
+                },
+                soundMode = sndMap?.let {
+                    SoundModeData(
+                        mode = runCatching {
+                            SoundMode.valueOf((it["mode"] as? String).orEmpty())
+                        }.getOrDefault(SoundMode.RINGER),
+                        volume = (it["volume"] as? Number)?.toInt() ?: 0,
+                        maxVolume = ((it["maxVolume"] as? Number)?.toInt() ?: 7).coerceAtLeast(1),
+                        doNotDisturb = (it["doNotDisturb"] as? Boolean) ?: false
+                    )
+                },
+                deviceState = devMap?.let {
+                    DeviceStateData(
+                        isLocked = asBoolDual(it, "isLocked", "locked", false),
+                        screenBrightness = (it["screenBrightness"] as? Number)?.toInt() ?: 128,
+                        isScreenOn = asBoolDual(it, "isScreenOn", "screenOn", true),
+                        wifiConnected = (it["wifiConnected"] as? Boolean) ?: false,
+                        wifiSsid = (it["wifiSsid"] as? String).orEmpty()
+                    )
+                },
+                activity = actMap?.let {
+                    ActivityData(
+                        type = runCatching {
+                            ActivityType.valueOf((it["type"] as? String).orEmpty())
+                        }.getOrDefault(ActivityType.UNKNOWN),
+                        confidence = (it["confidence"] as? Number)?.toInt() ?: 0,
+                        speedKmh = (it["speedKmh"] as? Number)?.toFloat() ?: 0f,
+                        stepCount = (it["stepCount"] as? Number)?.toInt() ?: 0
+                    )
+                },
+                weather = wMap?.let {
+                    WeatherData(
+                        temperature = (it["temperature"] as? Number)?.toDouble() ?: 0.0,
+                        feelsLike = (it["feelsLike"] as? Number)?.toDouble() ?: 0.0,
+                        humidity = (it["humidity"] as? Number)?.toInt() ?: 0,
+                        condition = runCatching {
+                            WeatherCondition.valueOf((it["condition"] as? String).orEmpty())
+                        }.getOrDefault(WeatherCondition.UNKNOWN),
+                        conditionDescription = (it["conditionDescription"] as? String).orEmpty(),
+                        windSpeed = (it["windSpeed"] as? Number)?.toDouble() ?: 0.0,
+                        localTime = (it["localTime"] as? String).orEmpty(),
+                        timezone = (it["timezone"] as? String).orEmpty()
+                    )
+                },
+                fallAlert = fallMap?.let {
+                    FallEvent(
+                        timestamp = (it["timestamp"] as? Number)?.toLong() ?: 0L,
+                        peakAcceleration = (it["peakAcceleration"] as? Number)?.toFloat() ?: 0f,
+                        location = parseLocationMap(it["location"] as? Map<*, *>),
+                        isMockEvent = asBoolDual(it, "isMockEvent", "mockEvent", false)
+                    )
+                },
+                updatedAt = (data["updatedAt"] as? Number)?.toLong() ?: 0L
+            )
+        }
+
+        private fun parseLocationMap(locMap: Map<*, *>?): LocationData? {
+            if (locMap == null) return null
+            val lat = (locMap["latitude"] as? Number)?.toDouble() ?: return null
+            val lng = (locMap["longitude"] as? Number)?.toDouble() ?: return null
+            return LocationData(
+                latitude = lat,
+                longitude = lng,
+                accuracy = (locMap["accuracy"] as? Number)?.toFloat() ?: 0f,
+                altitude = (locMap["altitude"] as? Number)?.toDouble() ?: 0.0,
+                speed = (locMap["speed"] as? Number)?.toFloat() ?: 0f,
+                timestamp = (locMap["timestamp"] as? Number)?.toLong() ?: 0L,
+                address = (locMap["address"] as? String).orEmpty()
+            )
+        }
+
+        internal fun buildWatchHeartbeatPayload(
+            normTarget: String,
+            normWatcher: String,
+            now: Long,
+            active: Boolean,
+            requestRefresh: Boolean
+        ): Map<String, Any> {
+            val payload = mutableMapOf<String, Any>(
+                "targetPhone" to normTarget,
+                "watchers" to mapOf(normWatcher to if (active) now else 0L)
+            )
+            if (requestRefresh) {
+                payload["refreshRequestedAt"] = now
+            }
+            return payload
+        }
+
+        internal fun buildRefreshPayload(
+            normTarget: String,
+            normWatcher: String,
+            now: Long
+        ): Map<String, Any> {
+            val payload = mutableMapOf<String, Any>(
+                "targetPhone" to normTarget,
+                "refreshRequestedAt" to now
+            )
+            if (normWatcher.isNotBlank()) {
+                payload["watchers"] = mapOf(normWatcher to now)
+            }
+            return payload
+        }
     }
 
     private fun recordError(e: Exception, normPhone: String, contextMsg: String) {
@@ -319,12 +546,12 @@ class FirestoreSessionManager @Inject constructor() {
             )
             batch.set(
                 db.collection(WATCH_SIGNALS_COLLECTION).document(normTarget),
-                mapOf("watchers.$normOwn" to FieldValue.delete()),
+                mapOf("watchers" to mapOf(normOwn to FieldValue.delete())),
                 SetOptions.merge()
             )
             batch.set(
                 db.collection(WATCH_SIGNALS_COLLECTION).document(normOwn),
-                mapOf("watchers.$normTarget" to FieldValue.delete()),
+                mapOf("watchers" to mapOf(normTarget to FieldValue.delete())),
                 SetOptions.merge()
             )
             withTimeout(WRITE_TIMEOUT_MS) { batch.commit().await() }
@@ -369,7 +596,7 @@ class FirestoreSessionManager @Inject constructor() {
                     )
                     batch.set(
                         db.collection(WATCH_SIGNALS_COLLECTION).document(normTarget),
-                        mapOf("watchers.$normOwn" to FieldValue.delete()),
+                        mapOf("watchers" to mapOf(normOwn to FieldValue.delete())),
                         SetOptions.merge()
                     )
                 }
@@ -390,9 +617,7 @@ class FirestoreSessionManager @Inject constructor() {
         val norm = CloudUser.normalizePhone(ownPhone)
         if (norm.isBlank()) return@withContext false
         try {
-            val payload = fields.filterValues { it != null }.toMutableMap()
-            payload["phoneNumber"] = norm
-            payload["updatedAt"] = System.currentTimeMillis()
+            val payload = toFirestoreLiveMap(fields, norm, System.currentTimeMillis())
             withTimeout(WRITE_TIMEOUT_MS) {
                 db.collection(LIVE_STATUS_COLLECTION).document(norm)
                     .set(payload, SetOptions.merge())
@@ -412,7 +637,7 @@ class FirestoreSessionManager @Inject constructor() {
             val doc = withTimeout(WRITE_TIMEOUT_MS) {
                 db.collection(LIVE_STATUS_COLLECTION).document(norm).get().await()
             }
-            if (doc.exists()) doc.toObject(LiveDeviceStatus::class.java) else null
+            if (doc.exists()) parseLiveDeviceStatus(doc.data) else null
         } catch (e: Exception) {
             recordError(e, norm, "Error fetching live status for $norm")
             null
@@ -432,7 +657,7 @@ class FirestoreSessionManager @Inject constructor() {
                     return@addSnapshotListener
                 }
                 val status = if (snapshot != null && snapshot.exists()) {
-                    snapshot.toObject(LiveDeviceStatus::class.java)
+                    parseLiveDeviceStatus(snapshot.data)
                 } else null
                 onStatusChanged(status)
             }
@@ -470,13 +695,7 @@ class FirestoreSessionManager @Inject constructor() {
         if (normTarget.isBlank() || normWatcher.isBlank()) return@withContext false
         try {
             val now = System.currentTimeMillis()
-            val payload = mutableMapOf<String, Any>(
-                "targetPhone" to normTarget,
-                "watchers.$normWatcher" to if (active) now else 0L
-            )
-            if (requestRefresh) {
-                payload["refreshRequestedAt"] = now
-            }
+            val payload = buildWatchHeartbeatPayload(normTarget, normWatcher, now, active, requestRefresh)
             withTimeout(WRITE_TIMEOUT_MS) {
                 db.collection(WATCH_SIGNALS_COLLECTION).document(normTarget)
                     .set(payload, SetOptions.merge())
@@ -495,13 +714,7 @@ class FirestoreSessionManager @Inject constructor() {
         if (normTarget.isBlank()) return@withContext false
         try {
             val now = System.currentTimeMillis()
-            val payload = mutableMapOf<String, Any>(
-                "targetPhone" to normTarget,
-                "refreshRequestedAt" to now
-            )
-            if (normWatcher.isNotBlank()) {
-                payload["watchers.$normWatcher"] = now
-            }
+            val payload = buildRefreshPayload(normTarget, normWatcher, now)
             withTimeout(WRITE_TIMEOUT_MS) {
                 db.collection(WATCH_SIGNALS_COLLECTION).document(normTarget)
                     .set(payload, SetOptions.merge())

@@ -2,6 +2,7 @@ package com.familyhub.app.data.model
 
 import com.familyhub.app.util.ShareHelper
 import com.google.android.gms.maps.model.LatLng
+import com.google.firebase.firestore.PropertyName
 
 // ── Location ──────────────────────────────────────────────────────────────────
 data class LocationData(
@@ -35,6 +36,7 @@ enum class WeatherCondition {
 // ── Battery ───────────────────────────────────────────────────────────────────
 data class BatteryData(
     val percentage: Int = 0,
+    @get:PropertyName("isCharging")
     val isCharging: Boolean = false,
     val chargingType: ChargingType = ChargingType.NONE,
     val health: Int = 0,
@@ -55,9 +57,11 @@ data class SoundModeData(
 
 // ── Device State ──────────────────────────────────────────────────────────────
 data class DeviceStateData(
-    val isLocked: Boolean = true,
+    @get:PropertyName("isLocked")
+    val isLocked: Boolean = false,
     val screenBrightness: Int = 128,
-    val isScreenOn: Boolean = false,
+    @get:PropertyName("isScreenOn")
+    val isScreenOn: Boolean = true,
     val wifiConnected: Boolean = false,
     val wifiSsid: String = ""
 )
@@ -90,6 +94,7 @@ data class FallEvent(
     val timestamp: Long = System.currentTimeMillis(),
     val peakAcceleration: Float = 0f,
     val location: LocationData? = null,
+    @get:PropertyName("isMockEvent")
     val isMockEvent: Boolean = false
 )
 
@@ -184,6 +189,7 @@ data class LiveDeviceStatus(
     val phoneNumber: String = "",
     val name: String = "",
     val installId: String = "",
+    @get:PropertyName("isStreamingLocation")
     val isStreamingLocation: Boolean = false,
     val shareDurationMinutes: Int = -1,
     val shareExpiresAt: Long = 0L,

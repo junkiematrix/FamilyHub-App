@@ -81,8 +81,9 @@ fun MainContainerScreen(
     val isActivelyViewingDashboard = isAppForeground &&
         selectedTab == HubTab.DASHBOARD &&
         dashboardState.selectedMember != null
+    val activeMemberPhone = dashboardState.selectedMember?.normalizedPhone.orEmpty()
 
-    LaunchedEffect(isActivelyViewingDashboard, dashboardState.selectedMemberPhone) {
+    LaunchedEffect(isActivelyViewingDashboard, activeMemberPhone) {
         dashboardViewModel.setWatcherActive(isActivelyViewingDashboard)
     }
 
