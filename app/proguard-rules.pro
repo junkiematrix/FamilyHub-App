@@ -1,0 +1,9 @@
+-keep class com.familyhub.app.** { *; }
+-keep class com.google.firebase.** { *; }
+-keep class com.google.android.gms.** { *; }
+-dontwarn com.google.android.gms.**
+-keep class retrofit2.** { *; }
+-keepattributes Signature
+-keepattributes *Annotation*
+-keep class com.familyhub.app.data.model.** { *; }
+-keep class com.familyhub.app.repository.** { *; }

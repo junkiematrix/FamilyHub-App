@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FamilyHub</string>
+    <string name="role_requester">I\'m Watching</string>
+    <string name="role_receiver">I\'m Being Watched</string>
+    <string name="approve">Allow</string>
+    <string name="decline">Decline</string>
+    <string name="refresh">Refresh</string>
+    <string name="fall_alert_title">⚠️ Emergency: Fall Detected!</string>
+    <string name="sharing_active">Location sharing active</string>
+    <string name="all_quiet">All Quiet — No Active Requests</string>
+    <string name="tap_to_refresh">Tap to refresh</string>
+    <string name="stop_sharing">Stop Sharing</string>
+    <string name="pairing_code_hint">Your pairing code</string>
+    <string name="permission_location_rationale">FamilyHub needs location permission to track your family member\'s safety.</string>
+    <string name="permission_notification_rationale">FamilyHub needs notification permission for emergency alerts.</string>
+    <string name="channel_foreground_name">Background Service</string>
+    <string name="channel_alerts_name">Emergency Alerts</string>
+    <string name="channel_requests_name">Access Requests</string>
+</resources>

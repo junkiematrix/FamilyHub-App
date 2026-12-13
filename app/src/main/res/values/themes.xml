@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Base XML theme for a Jetpack Compose app.
+      Uses the platform's DeviceDefault theme — Compose handles ALL visual styling
+      via FamilyHubTheme composable. No Material XML library dependency needed.
+    -->
+    <style name="Theme.FamilyHub" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    </style>
+
+    <style name="Theme.FamilyHub.SplashScreen" parent="Theme.SplashScreen">
+        <item name="android:windowBackground">@color/ic_launcher_background</item>
+        <item name="windowSplashScreenBackground">@color/ic_launcher_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.FamilyHub</item>
+    </style>
+</resources>
