@@ -30,9 +30,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.familyhub.app.BuildConfig
 import com.familyhub.app.data.model.LocationDuration
 import com.familyhub.app.data.model.MapTypeChoice
 import com.familyhub.app.data.model.ThemeMode
+import com.familyhub.app.repository.AppUpdateState
 import com.familyhub.app.util.ShareHelper
 import com.familyhub.app.viewmodel.ProfileViewModel
 import kotlinx.coroutines.launch
@@ -49,6 +51,7 @@ fun ProfileScreen(
     val profile by viewModel.profile.collectAsStateWithLifecycle()
     val pairedMembers by viewModel.pairedMembers.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -348,7 +351,12 @@ fun ProfileScreen(
                         ) {
                             Icon(Icons.Default.Code, contentDescription = "GitHub", tint = MaterialTheme.colorScheme.primary)
                             Column {
-                                Text("FamilyHub APK Download", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                Text("FamilyHub APK & Updates", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Installed: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                                 Text(
                                     profile.githubUrl.ifBlank { ShareHelper.DEFAULT_GITHUB_URL },
                                     style = MaterialTheme.typography.bodySmall,
@@ -364,7 +372,86 @@ fun ProfileScreen(
                         }
                     }
 
+                    when (val u = updateState) {
+                        is AppUpdateState.Checking -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Text(
+                                    "Checking GitHub for newer version...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        is AppUpdateState.Downloading -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                val pct = (u.progress * 100).toInt()
+                                Text(
+                                    if (u.totalBytes > 0L) "Auto-downloading ${u.versionTag}... $pct%" else "Auto-downloading ${u.versionTag}...",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                if (u.totalBytes > 0L) {
+                                    LinearProgressIndicator(
+                                        progress = { u.progress.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                        }
+                        is AppUpdateState.ReadyToInstall -> {
+                            val mb = String.format(Locale.US, "%.1f MB", u.sizeBytes / (1024f * 1024f))
+                            Text(
+                                "New update ${u.versionTag} downloaded ($mb) — ready to install!",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        is AppUpdateState.UpToDate -> {
+                            Text(
+                                "You are on the latest version (${u.currentVersion}).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        is AppUpdateState.Error -> {
+                            Text(
+                                u.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        AppUpdateState.Idle -> Unit
+                    }
+
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val readyState = updateState as? AppUpdateState.ReadyToInstall
+                        if (readyState != null) {
+                            Button(
+                                onClick = { viewModel.installDownloadedUpdate(readyState.apkPath) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Install ${readyState.versionTag}")
+                            }
+                        } else {
+                            Button(
+                                onClick = { viewModel.checkForUpdatesNow() },
+                                enabled = updateState !is AppUpdateState.Checking && updateState !is AppUpdateState.Downloading,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Check Updates")
+                            }
+                        }
                         OutlinedButton(
                             onClick = {
                                 val url = profile.githubUrl.ifBlank { ShareHelper.DEFAULT_GITHUB_URL }
@@ -378,8 +465,11 @@ fun ProfileScreen(
                         ) {
                             Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Download")
+                            Text("Browser")
                         }
+                    }
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
                                 val url = profile.githubUrl.ifBlank { ShareHelper.DEFAULT_GITHUB_URL }
@@ -390,11 +480,11 @@ fun ProfileScreen(
                                 }
                                 context.startActivity(Intent.createChooser(shareIntent, "Share APK Link"))
                             },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Share APK")
+                            Text("Share APK Link")
                         }
                     }
                 }

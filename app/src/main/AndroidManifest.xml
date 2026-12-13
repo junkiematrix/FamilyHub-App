@@ -36,6 +36,9 @@
     <!-- Wake lock for foreground service -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- In-app APK self-update installer prompt -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <application
         android:name=".FamilyHubApp"
         android:allowBackup="true"
@@ -119,6 +122,17 @@
                 <action android:name="com.familyhub.app.MOCK_FALL" />
             </intent-filter>
         </receiver>
+
+        <!-- FileProvider for launching downloaded APK updates -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 </manifest>

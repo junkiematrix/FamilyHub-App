@@ -5,6 +5,7 @@ import com.familyhub.app.data.model.CloudUser
 import com.familyhub.app.data.model.SoundMode
 import com.familyhub.app.data.remote.RemoteLogger
 import com.familyhub.app.domain.LocationLifecycle
+import com.familyhub.app.repository.AppUpdateRepository
 import com.familyhub.app.repository.TelemetryRepository
 import org.junit.Assert.*
 import org.junit.Test
@@ -160,5 +161,40 @@ class TelemetryAndPolicyTest {
         val f2 = RemoteLogger.buildExportFilename("v1.0.1", "+91 85478-71929", "a3f91c02", 2L, "20261213_081005")
         assertEquals("familyhub_v1.0.1_logs_8547871929_A3F91C02_up0001_20261213_081000.txt", f1)
         assertEquals("familyhub_v1.0.1_logs_8547871929_A3F91C02_up0002_20261213_081005.txt", f2)
+    }
+
+    @Test
+    fun `updater compares semantic versions and parses GitHub release APK metadata`() {
+        assertTrue(AppUpdateRepository.isRemoteVersionNewer("v1.0.3", "1.0.2"))
+        assertTrue(AppUpdateRepository.isRemoteVersionNewer("1.1.0", "v1.0.9"))
+        assertTrue(AppUpdateRepository.isRemoteVersionNewer("v2.0.0", "1.9.9"))
+        assertFalse(AppUpdateRepository.isRemoteVersionNewer("v1.0.2", "1.0.2"))
+        assertFalse(AppUpdateRepository.isRemoteVersionNewer("v1.0.1", "1.0.2"))
+
+        assertEquals(
+            "junkiematrix" to "FamilyHub-App",
+            AppUpdateRepository.parseGitHubRepo("https://github.com/junkiematrix/FamilyHub-App/releases/download/v1.0.2/FamilyHub-v1.0.2.apk")
+        )
+        assertEquals(
+            "v1.0.3",
+            AppUpdateRepository.parseTagFromRedirectUrl("https://github.com/junkiematrix/FamilyHub-App/releases/tag/v1.0.3")
+        )
+
+        val json = """
+            {
+              "tag_name": "v1.0.3",
+              "body": "Bug fixes",
+              "assets": [
+                {"name": "checksums.txt", "browser_download_url": "https://example.com/checksums.txt", "size": 128},
+                {"name": "FamilyHub-v1.0.3.apk", "browser_download_url": "https://github.com/junkiematrix/FamilyHub-App/releases/download/v1.0.3/FamilyHub-v1.0.3.apk", "size": 24000000}
+              ]
+            }
+        """.trimIndent()
+        val parsed = AppUpdateRepository.parseReleaseJson(json, "junkiematrix", "FamilyHub-App")
+        assertNotNull(parsed)
+        assertEquals("v1.0.3", parsed!!.tagName)
+        assertEquals("FamilyHub-v1.0.3.apk", parsed.assetName)
+        assertEquals(24_000_000L, parsed.assetSizeBytes)
+        assertEquals("https://github.com/junkiematrix/FamilyHub-App/releases/download/v1.0.3/FamilyHub-v1.0.3.apk", parsed.downloadUrl)
     }
 }

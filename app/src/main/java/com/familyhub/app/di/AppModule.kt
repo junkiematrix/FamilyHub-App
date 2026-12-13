@@ -2,6 +2,7 @@ package com.familyhub.app.di
 
 import android.content.Context
 import com.familyhub.app.data.local.AppPreferences
+import com.familyhub.app.repository.AppUpdateRepository
 import com.familyhub.app.repository.FallDetectionRepository
 import com.familyhub.app.repository.LocationRepository
 import com.familyhub.app.repository.TelemetryRepository
@@ -44,4 +45,10 @@ object AppModule {
     fun provideFallDetectionRepository(
         @ApplicationContext context: Context
     ): FallDetectionRepository = FallDetectionRepository(context)
+
+    @Provides
+    @Singleton
+    fun provideAppUpdateRepository(
+        @ApplicationContext context: Context
+    ): AppUpdateRepository = AppUpdateRepository(context)
 }

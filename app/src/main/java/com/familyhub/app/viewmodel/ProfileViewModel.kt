@@ -9,6 +9,9 @@ import com.familyhub.app.data.model.ThemeMode
 import com.familyhub.app.data.model.UserProfile
 import com.familyhub.app.data.remote.FirestoreSessionManager
 import com.familyhub.app.data.remote.RemoteLogger
+import com.familyhub.app.repository.AppUpdateRepository
+import com.familyhub.app.repository.AppUpdateState
+import com.familyhub.app.repository.InstallerLaunchResult
 import com.google.firebase.firestore.ListenerRegistration
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.*
@@ -23,8 +26,11 @@ data class PairedSummary(
 @HiltViewModel
 class ProfileViewModel @Inject constructor(
     private val prefs: AppPreferences,
-    private val firestoreSync: FirestoreSessionManager
+    private val firestoreSync: FirestoreSessionManager,
+    private val appUpdater: AppUpdateRepository
 ) : ViewModel() {
+
+    val updateState: StateFlow<AppUpdateState> = appUpdater.updateState
 
     private val _profile = MutableStateFlow(UserProfile())
     val profile: StateFlow<UserProfile> = _profile.asStateFlow()
@@ -170,6 +176,30 @@ class ProfileViewModel @Inject constructor(
 
     fun loggerDeviceIdentitySummary(): String =
         "${RemoteLogger.getDeviceId()} (${RemoteLogger.getDeviceModelLabel()}) • ${RemoteLogger.getVersionTag()}"
+
+    fun checkUpdatesOnStartup() {
+        appUpdater.checkOnStartupIfNeeded(_profile.value.githubUrl)
+    }
+
+    fun checkForUpdatesNow() {
+        appUpdater.checkForUpdates(
+            githubUrl = _profile.value.githubUrl,
+            autoDownload = true,
+            userInitiated = true
+        )
+    }
+
+    fun installDownloadedUpdate(apkPath: String) {
+        when (appUpdater.launchApkInstaller(apkPath)) {
+            InstallerLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION -> {
+                _statusMessage.value = "Please allow 'Install unknown apps' for FamilyHub, then tap Install Update again."
+            }
+            InstallerLaunchResult.FAILED -> {
+                _statusMessage.value = "Failed to open APK installer."
+            }
+            InstallerLaunchResult.LAUNCHED -> Unit
+        }
+    }
 
     fun clearLocalLogs() {
         viewModelScope.launch {
