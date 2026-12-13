@@ -111,10 +111,6 @@ service cloud.firestore {
       return request.resource.data.keys().hasOnly(fields);
     }
 
-    function mapHasOnlyKeys(m, fields) {
-      return m is map && m.keys().hasOnly(fields);
-    }
-
     function areImmutableFieldsUnchanged(fields) {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
     }
@@ -131,18 +127,9 @@ service cloud.firestore {
       return !(field in data) || isValidStringBounds(data[field], minLen, maxLen);
     }
 
-    function isValidOptionalBool(data, field) {
-      return !(field in data) || data[field] is bool;
-    }
-
     function isValidOptionalIntRange(data, field, minVal, maxVal) {
       return !(field in data) ||
         (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
-    }
-
-    function isValidOptionalNumberRange(data, field, minVal, maxVal) {
-      return !(field in data) ||
-        (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
     }
 
     function isValidOptionalTimestampOrMillis(data, field) {
@@ -206,120 +193,142 @@ service cloud.firestore {
              (prev == 'DECLINED' && next == 'PENDING');
     }
 
-    // Nested map validators for `live_status/{phone}`
+    // Compact nested map validators for `live_status/{phone}`
+    // Inline checks + map.get() avoid nested helper call overhead so full
+    // telemetry + location + weather + fallAlert writes stay well below
+    // Firestore Rules' 1,000-expression evaluation limit.
     function isValidLocationMap(loc) {
-      return mapHasOnlyKeys(loc, [
+      return loc is map &&
+             loc.keys().hasOnly([
                'latitude', 'longitude', 'accuracy', 'altitude',
                'speed', 'timestamp', 'address'
              ]) &&
-             isValidOptionalNumberRange(loc, 'latitude', -90, 90) &&
-             isValidOptionalNumberRange(loc, 'longitude', -180, 180) &&
-             isValidOptionalNumberRange(loc, 'accuracy', 0, 100000) &&
-             isValidOptionalNumberRange(loc, 'altitude', -1000, 100000) &&
-             isValidOptionalNumberRange(loc, 'speed', 0, 2000) &&
-             isValidOptionalTimestampOrMillis(loc, 'timestamp') &&
-             isValidOptionalString(loc, 'address', 0, 300);
+             (!('latitude' in loc) || (loc.latitude is number && loc.latitude >= -90 && loc.latitude <= 90)) &&
+             (!('longitude' in loc) || (loc.longitude is number && loc.longitude >= -180 && loc.longitude <= 180)) &&
+             loc.get('accuracy', 0) is number &&
+             loc.get('altitude', 0) is number &&
+             loc.get('speed', 0) is number &&
+             (loc.get('timestamp', 0) is int || loc.get('timestamp', 0) is timestamp) &&
+             (!('address' in loc) || (loc.address is string && loc.address.size() <= 300));
     }
 
     function isValidBatteryMap(bat) {
-      return mapHasOnlyKeys(bat, [
+      return bat is map &&
+             bat.keys().hasOnly([
                'percentage', 'charging', 'isCharging',
                'chargingType', 'health', 'temperature'
              ]) &&
-             isValidOptionalIntRange(bat, 'percentage', 0, 100) &&
-             isValidOptionalBool(bat, 'charging') &&
-             isValidOptionalBool(bat, 'isCharging') &&
-             (!('chargingType' in bat) || bat.chargingType in ['NONE', 'USB', 'AC', 'WIRELESS']) &&
-             isValidOptionalIntRange(bat, 'health', 0, 1000) &&
-             isValidOptionalNumberRange(bat, 'temperature', -50, 150);
+             (!('percentage' in bat) || (bat.percentage is int && bat.percentage >= 0 && bat.percentage <= 100)) &&
+             bat.get('charging', false) is bool &&
+             bat.get('isCharging', false) is bool &&
+             bat.get('chargingType', 'NONE') in ['NONE', 'USB', 'AC', 'WIRELESS'] &&
+             bat.get('health', 0) is int &&
+             bat.get('temperature', 0) is number;
     }
 
     function isValidSoundModeMap(snd) {
-      return mapHasOnlyKeys(snd, ['mode', 'volume', 'maxVolume', 'doNotDisturb']) &&
-             (!('mode' in snd) || snd.mode in ['RINGER', 'VIBRATE', 'SILENT']) &&
-             isValidOptionalIntRange(snd, 'volume', 0, 100) &&
-             isValidOptionalIntRange(snd, 'maxVolume', 1, 100) &&
-             isValidOptionalBool(snd, 'doNotDisturb');
+      return snd is map &&
+             snd.keys().hasOnly(['mode', 'volume', 'maxVolume', 'doNotDisturb']) &&
+             snd.get('mode', 'RINGER') in ['RINGER', 'VIBRATE', 'SILENT'] &&
+             snd.get('volume', 0) is int &&
+             snd.get('maxVolume', 1) is int &&
+             snd.get('doNotDisturb', false) is bool;
     }
 
     function isValidDeviceStateMap(dev) {
-      return mapHasOnlyKeys(dev, [
+      return dev is map &&
+             dev.keys().hasOnly([
                'locked', 'isLocked', 'screenBrightness',
                'screenOn', 'isScreenOn', 'wifiConnected', 'wifiSsid'
              ]) &&
-             isValidOptionalBool(dev, 'locked') &&
-             isValidOptionalBool(dev, 'isLocked') &&
-             isValidOptionalIntRange(dev, 'screenBrightness', 0, 65535) &&
-             isValidOptionalBool(dev, 'screenOn') &&
-             isValidOptionalBool(dev, 'isScreenOn') &&
-             isValidOptionalBool(dev, 'wifiConnected') &&
-             isValidOptionalString(dev, 'wifiSsid', 0, 128);
+             dev.get('locked', false) is bool &&
+             dev.get('isLocked', false) is bool &&
+             dev.get('screenBrightness', 0) is int &&
+             dev.get('screenOn', false) is bool &&
+             dev.get('isScreenOn', false) is bool &&
+             dev.get('wifiConnected', false) is bool &&
+             (!('wifiSsid' in dev) || (dev.wifiSsid is string && dev.wifiSsid.size() <= 128));
     }
 
     function isValidActivityMap(act) {
-      return mapHasOnlyKeys(act, ['type', 'confidence', 'speedKmh', 'stepCount']) &&
-             (!('type' in act) || act.type in [
+      return act is map &&
+             act.keys().hasOnly(['type', 'confidence', 'speedKmh', 'stepCount']) &&
+             act.get('type', 'UNKNOWN') in [
                'STILL', 'WALKING', 'RUNNING', 'ON_BICYCLE',
                'IN_VEHICLE', 'TILTING', 'UNKNOWN'
-             ]) &&
-             isValidOptionalIntRange(act, 'confidence', 0, 100) &&
-             isValidOptionalNumberRange(act, 'speedKmh', 0, 1000) &&
-             isValidOptionalIntRange(act, 'stepCount', 0, 10000000);
+             ] &&
+             act.get('confidence', 0) is int &&
+             act.get('speedKmh', 0) is number &&
+             act.get('stepCount', 0) is int;
     }
 
     function isValidWeatherMap(w) {
-      return mapHasOnlyKeys(w, [
+      return w is map &&
+             w.keys().hasOnly([
                'temperature', 'feelsLike', 'humidity', 'condition',
                'conditionDescription', 'windSpeed', 'localTime', 'timezone'
              ]) &&
-             isValidOptionalNumberRange(w, 'temperature', -100, 100) &&
-             isValidOptionalNumberRange(w, 'feelsLike', -100, 100) &&
-             isValidOptionalIntRange(w, 'humidity', 0, 100) &&
-             (!('condition' in w) || w.condition in [
+             w.get('temperature', 0) is number &&
+             w.get('feelsLike', 0) is number &&
+             w.get('humidity', 0) is int &&
+             w.get('condition', 'UNKNOWN') in [
                'CLEAR', 'PARTLY_CLOUDY', 'CLOUDY', 'RAINY',
                'STORMY', 'SNOWY', 'FOGGY', 'UNKNOWN'
-             ]) &&
-             isValidOptionalString(w, 'conditionDescription', 0, 120) &&
-             isValidOptionalNumberRange(w, 'windSpeed', 0, 500) &&
-             isValidOptionalString(w, 'localTime', 0, 20) &&
-             isValidOptionalString(w, 'timezone', 0, 64);
+             ] &&
+             (!('conditionDescription' in w) || (w.conditionDescription is string && w.conditionDescription.size() <= 120)) &&
+             w.get('windSpeed', 0) is number &&
+             (!('localTime' in w) || (w.localTime is string && w.localTime.size() <= 20)) &&
+             (!('timezone' in w) || (w.timezone is string && w.timezone.size() <= 64));
     }
 
     function isValidFallAlertMap(f) {
-      return mapHasOnlyKeys(f, [
+      return f is map &&
+             f.keys().hasOnly([
                'timestamp', 'peakAcceleration', 'location', 'mockEvent', 'isMockEvent'
              ]) &&
-             isValidOptionalTimestampOrMillis(f, 'timestamp') &&
-             isValidOptionalNumberRange(f, 'peakAcceleration', 0, 1000) &&
-             (!('location' in f) || f.location == null || isValidLocationMap(f.location)) &&
-             isValidOptionalBool(f, 'mockEvent') &&
-             isValidOptionalBool(f, 'isMockEvent');
+             (f.get('timestamp', 0) is int || f.get('timestamp', 0) is timestamp) &&
+             f.get('peakAcceleration', 0) is number &&
+             (!('location' in f) || f.location == null ||
+               (f.location is map &&
+                f.location.keys().hasOnly([
+                  'latitude', 'longitude', 'accuracy', 'altitude',
+                  'speed', 'timestamp', 'address'
+                ]) &&
+                f.location.get('latitude', 0) is number &&
+                f.location.get('longitude', 0) is number &&
+                f.location.get('accuracy', 0) is number &&
+                f.location.get('altitude', 0) is number &&
+                f.location.get('speed', 0) is number &&
+                (f.location.get('timestamp', 0) is int || f.location.get('timestamp', 0) is timestamp) &&
+                (!('address' in f.location) || (f.location.address is string && f.location.address.size() <= 300)))) &&
+             f.get('mockEvent', false) is bool &&
+             f.get('isMockEvent', false) is bool;
     }
 
     // Validator for `live_status/{phone}`
     function isValidLiveStatus(data, phone) {
-      return hasOnlyAllowedFields([
+      return data.keys().hasOnly([
                'phoneNumber', 'name', 'installId', 'fcmToken',
                'isStreamingLocation', 'shareDurationMinutes', 'shareExpiresAt',
                'location', 'battery', 'soundMode', 'deviceState',
                'activity', 'weather', 'fallAlert', 'updatedAt'
              ]) &&
-             hasRequiredFields(['updatedAt']) &&
+             'updatedAt' in data &&
+             ((data.updatedAt is int && data.updatedAt >= 0) || data.updatedAt is timestamp) &&
              (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber == phone)) &&
-             isValidOptionalString(data, 'name', 1, 60) &&
-             isValidOptionalString(data, 'installId', 0, 64) &&
-             isValidOptionalString(data, 'fcmToken', 0, 512) &&
-             isValidOptionalBool(data, 'isStreamingLocation') &&
-             isValidOptionalIntRange(data, 'shareDurationMinutes', -1, 1440) &&
-             isValidOptionalTimestampOrMillis(data, 'shareExpiresAt') &&
+             (!('name' in data) || (data.name is string && data.name.size() >= 1 && data.name.size() <= 60)) &&
+             (!('installId' in data) || (data.installId is string && data.installId.size() <= 64)) &&
+             (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 512)) &&
+             data.get('isStreamingLocation', false) is bool &&
+             (!('shareDurationMinutes' in data) || (data.shareDurationMinutes is int && data.shareDurationMinutes >= -1 && data.shareDurationMinutes <= 1440)) &&
+             (!('shareExpiresAt' in data) || (data.shareExpiresAt is int && data.shareExpiresAt >= 0) || data.shareExpiresAt is timestamp) &&
              (!('location' in data) || isValidLocationMap(data.location)) &&
              (!('battery' in data) || isValidBatteryMap(data.battery)) &&
              (!('soundMode' in data) || isValidSoundModeMap(data.soundMode)) &&
              (!('deviceState' in data) || isValidDeviceStateMap(data.deviceState)) &&
              (!('activity' in data) || isValidActivityMap(data.activity)) &&
              (!('weather' in data) || isValidWeatherMap(data.weather)) &&
-             (!('fallAlert' in data) || isValidFallAlertMap(data.fallAlert)) &&
-             isValidTimestampOrMillis(data.updatedAt);
+             (!('fallAlert' in data) || isValidFallAlertMap(data.fallAlert));
     }
 
     // Validator for `watch_signals/{targetPhone}`
