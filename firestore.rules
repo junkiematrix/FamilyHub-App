@@ -1,0 +1,440 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — FamilyHub (project: family-hub-live-2026)
+// ===============================================================
+//
+// ARCHITECTURE NOTE (Unauthenticated Phone-Number Discovery):
+//   FamilyHub currently operates without Firebase Authentication
+//   (`request.auth == null` on Android SDK clients). Identity is
+//   keyed by normalized 7-15 digit phone numbers (`^[0-9]{7,15}$`).
+//   These rules strictly enforce collection scoping, document ID
+//   formats, field allowlists, data types, enum values, and size
+//   bounds to prevent schema pollution, DoS payloads, and bulk
+//   location/crash scraping.
+//
+// Collection: users
+// Document ID: {phone} (7-15 digits: ^[0-9]{7,15}$)
+// Fields:
+//   - phoneNumber: string (optional on partial merge, must equal doc {phone}, immutable once set)
+//   - rawPhone: string (optional, 0..30 chars)
+//   - name: string (optional on partial merge, 1..60 chars)
+//   - installId: string (optional, 0..64 chars)
+//   - fcmToken: string (optional, 0..512 chars)
+//   - familyMembers: list (optional, max 50 entries)
+//   - shareDurationMinutes: int (optional, -1..1440)
+//   - shareExpiresAt: int | timestamp (optional, >= 0)
+//   - updatedAt: int | timestamp (required, >= 0)
+//
+// Subcollection: users/{receiverPhone}/family_requests
+// Document ID: {requesterPhone} (7-15 digits, != receiverPhone)
+// Fields:
+//   - requesterPhone: string (required, equals {requesterPhone}, immutable)
+//   - requesterName: string (required, 1..60 chars)
+//   - requesterInstallId: string (required, 0..64 chars)
+//   - receiverPhone: string (required, equals {receiverPhone}, immutable)
+//   - timestamp: int | timestamp (required, >= 0)
+//   - status: string (required, 'PENDING' | 'ACCEPTED' | 'DECLINED')
+//
+// Collection: live_status
+// Document ID: {phone} (7-15 digits: ^[0-9]{7,15}$)
+// Fields (written via SetOptions.merge() by ReceiverForegroundService & FirestoreSessionManager):
+//   - phoneNumber: string (optional on partial merge, must equal {phone}, immutable once set)
+//   - name: string (optional, 1..60 chars)
+//   - installId: string (optional, 0..64 chars)
+//   - fcmToken: string (optional, 0..512 chars)
+//   - isStreamingLocation: bool (optional)
+//   - shareDurationMinutes: int (optional, -1..1440)
+//   - shareExpiresAt: int | timestamp (optional, >= 0)
+//   - location: map (optional, LocationData)
+//   - battery: map (optional, BatteryData)
+//   - soundMode: map (optional, SoundModeData)
+//   - deviceState: map (optional, DeviceStateData)
+//   - activity: map (optional, ActivityData)
+//   - weather: map (optional, WeatherData)
+//   - fallAlert: map (optional, FallEvent)
+//   - updatedAt: int | timestamp (required, >= 0)
+//
+// Collection: watch_signals
+// Document ID: {targetPhone} (7-15 digits: ^[0-9]{7,15}$)
+// Fields:
+//   - targetPhone: string (optional on FieldValue.delete() merge, equals {targetPhone}, immutable once set)
+//   - watchers: map (optional, max 50 entries)
+//   - refreshRequestedAt: int | timestamp (optional, >= 0)
+//
+// Collection: crashes (write-only)
+// Document ID: {logId} (1..80 chars: ^[A-Za-z0-9_.-]{1,80}$)
+// Fields (all 13 required):
+//   - logId: string (equals {logId}, 1..80 chars)
+//   - seq: int (>= 0)
+//   - versionTag: string (1..32 chars)
+//   - versionCode: int (>= 0)
+//   - deviceId: string (1..64 chars)
+//   - timestamp: int | timestamp (>= 0)
+//   - time: string (1..40 chars)
+//   - level: string (must equal 'CRASH')
+//   - tag: string (1..40 chars)
+//   - message: string (0..500 chars)
+//   - stackTrace: string (0..16000 chars)
+//   - device: string (0..120 chars)
+//   - phone: string (0..20 chars)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Note: This app currently uses unauthenticated phone-number discovery
+    // (`request.auth == null`). When migrating to Firebase Auth, add
+    // `isAuthenticated()` / `isOwner(phone)` helpers here and require them
+    // in all collection rules below.
+
+    // Phone & ID validation
+    function isValidPhone(phone) {
+      return phone is string && phone.matches('^[0-9]{7,15}$');
+    }
+
+    function isValidCrashLogId(logId) {
+      return logId is string && logId.matches('^[A-Za-z0-9_.-]{1,80}$');
+    }
+
+    // Schema & field helpers
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function mapHasOnlyKeys(m, fields) {
+      return m is map && m.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidTimestampOrMillis(val) {
+      return (val is int && val >= 0) || val is timestamp;
+    }
+
+    function isValidStringBounds(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidStringBounds(data[field], minLen, maxLen);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isValidOptionalIntRange(data, field, minVal, maxVal) {
+      return !(field in data) ||
+        (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidOptionalNumberRange(data, field, minVal, maxVal) {
+      return !(field in data) ||
+        (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidOptionalTimestampOrMillis(data, field) {
+      return !(field in data) || isValidTimestampOrMillis(data[field]);
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    function isValidMap(mapVal, maxSize) {
+      return mapVal is map && mapVal.size() <= maxSize;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    // Validator for `users/{phone}`
+    function isValidUser(data, phone) {
+      return hasOnlyAllowedFields([
+               'phoneNumber', 'rawPhone', 'name', 'installId', 'fcmToken',
+               'familyMembers', 'shareDurationMinutes', 'shareExpiresAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['updatedAt']) &&
+             (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber == phone)) &&
+             isValidOptionalString(data, 'rawPhone', 0, 30) &&
+             isValidOptionalString(data, 'name', 1, 60) &&
+             isValidOptionalString(data, 'installId', 0, 64) &&
+             isValidOptionalString(data, 'fcmToken', 0, 512) &&
+             (!('familyMembers' in data) || isValidList(data.familyMembers, 50)) &&
+             isValidOptionalIntRange(data, 'shareDurationMinutes', -1, 1440) &&
+             isValidOptionalTimestampOrMillis(data, 'shareExpiresAt') &&
+             isValidTimestampOrMillis(data.updatedAt);
+    }
+
+    // Validator for `users/{receiverPhone}/family_requests/{requesterPhone}`
+    function isValidFamilyRequest(data, receiverPhone, requesterPhone) {
+      return hasOnlyAllowedFields([
+               'requesterPhone', 'requesterName', 'requesterInstallId',
+               'receiverPhone', 'timestamp', 'status'
+             ]) &&
+             hasRequiredFields([
+               'requesterPhone', 'requesterName', 'requesterInstallId',
+               'receiverPhone', 'timestamp', 'status'
+             ]) &&
+             data.requesterPhone is string &&
+             data.requesterPhone == requesterPhone &&
+             data.receiverPhone is string &&
+             data.receiverPhone == receiverPhone &&
+             isValidStringBounds(data.requesterName, 1, 60) &&
+             isValidStringBounds(data.requesterInstallId, 0, 64) &&
+             isValidTimestampOrMillis(data.timestamp) &&
+             data.status in ['PENDING', 'ACCEPTED', 'DECLINED'];
+    }
+
+    function isValidRequestStatusTransition() {
+      let prev = resource.data.status;
+      let next = request.resource.data.status;
+      return (prev == 'PENDING' && next in ['PENDING', 'ACCEPTED', 'DECLINED']) ||
+             (prev == 'DECLINED' && next == 'PENDING');
+    }
+
+    // Nested map validators for `live_status/{phone}`
+    function isValidLocationMap(loc) {
+      return mapHasOnlyKeys(loc, [
+               'latitude', 'longitude', 'accuracy', 'altitude',
+               'speed', 'timestamp', 'address'
+             ]) &&
+             isValidOptionalNumberRange(loc, 'latitude', -90, 90) &&
+             isValidOptionalNumberRange(loc, 'longitude', -180, 180) &&
+             isValidOptionalNumberRange(loc, 'accuracy', 0, 100000) &&
+             isValidOptionalNumberRange(loc, 'altitude', -1000, 100000) &&
+             isValidOptionalNumberRange(loc, 'speed', 0, 2000) &&
+             isValidOptionalTimestampOrMillis(loc, 'timestamp') &&
+             isValidOptionalString(loc, 'address', 0, 300);
+    }
+
+    function isValidBatteryMap(bat) {
+      return mapHasOnlyKeys(bat, [
+               'percentage', 'charging', 'isCharging',
+               'chargingType', 'health', 'temperature'
+             ]) &&
+             isValidOptionalIntRange(bat, 'percentage', 0, 100) &&
+             isValidOptionalBool(bat, 'charging') &&
+             isValidOptionalBool(bat, 'isCharging') &&
+             (!('chargingType' in bat) || bat.chargingType in ['NONE', 'USB', 'AC', 'WIRELESS']) &&
+             isValidOptionalIntRange(bat, 'health', 0, 1000) &&
+             isValidOptionalNumberRange(bat, 'temperature', -50, 150);
+    }
+
+    function isValidSoundModeMap(snd) {
+      return mapHasOnlyKeys(snd, ['mode', 'volume', 'maxVolume', 'doNotDisturb']) &&
+             (!('mode' in snd) || snd.mode in ['RINGER', 'VIBRATE', 'SILENT']) &&
+             isValidOptionalIntRange(snd, 'volume', 0, 100) &&
+             isValidOptionalIntRange(snd, 'maxVolume', 1, 100) &&
+             isValidOptionalBool(snd, 'doNotDisturb');
+    }
+
+    function isValidDeviceStateMap(dev) {
+      return mapHasOnlyKeys(dev, [
+               'locked', 'isLocked', 'screenBrightness',
+               'screenOn', 'isScreenOn', 'wifiConnected', 'wifiSsid'
+             ]) &&
+             isValidOptionalBool(dev, 'locked') &&
+             isValidOptionalBool(dev, 'isLocked') &&
+             isValidOptionalIntRange(dev, 'screenBrightness', 0, 65535) &&
+             isValidOptionalBool(dev, 'screenOn') &&
+             isValidOptionalBool(dev, 'isScreenOn') &&
+             isValidOptionalBool(dev, 'wifiConnected') &&
+             isValidOptionalString(dev, 'wifiSsid', 0, 128);
+    }
+
+    function isValidActivityMap(act) {
+      return mapHasOnlyKeys(act, ['type', 'confidence', 'speedKmh', 'stepCount']) &&
+             (!('type' in act) || act.type in [
+               'STILL', 'WALKING', 'RUNNING', 'ON_BICYCLE',
+               'IN_VEHICLE', 'TILTING', 'UNKNOWN'
+             ]) &&
+             isValidOptionalIntRange(act, 'confidence', 0, 100) &&
+             isValidOptionalNumberRange(act, 'speedKmh', 0, 1000) &&
+             isValidOptionalIntRange(act, 'stepCount', 0, 10000000);
+    }
+
+    function isValidWeatherMap(w) {
+      return mapHasOnlyKeys(w, [
+               'temperature', 'feelsLike', 'humidity', 'condition',
+               'conditionDescription', 'windSpeed', 'localTime', 'timezone'
+             ]) &&
+             isValidOptionalNumberRange(w, 'temperature', -100, 100) &&
+             isValidOptionalNumberRange(w, 'feelsLike', -100, 100) &&
+             isValidOptionalIntRange(w, 'humidity', 0, 100) &&
+             (!('condition' in w) || w.condition in [
+               'CLEAR', 'PARTLY_CLOUDY', 'CLOUDY', 'RAINY',
+               'STORMY', 'SNOWY', 'FOGGY', 'UNKNOWN'
+             ]) &&
+             isValidOptionalString(w, 'conditionDescription', 0, 120) &&
+             isValidOptionalNumberRange(w, 'windSpeed', 0, 500) &&
+             isValidOptionalString(w, 'localTime', 0, 20) &&
+             isValidOptionalString(w, 'timezone', 0, 64);
+    }
+
+    function isValidFallAlertMap(f) {
+      return mapHasOnlyKeys(f, [
+               'timestamp', 'peakAcceleration', 'location', 'mockEvent', 'isMockEvent'
+             ]) &&
+             isValidOptionalTimestampOrMillis(f, 'timestamp') &&
+             isValidOptionalNumberRange(f, 'peakAcceleration', 0, 1000) &&
+             (!('location' in f) || f.location == null || isValidLocationMap(f.location)) &&
+             isValidOptionalBool(f, 'mockEvent') &&
+             isValidOptionalBool(f, 'isMockEvent');
+    }
+
+    // Validator for `live_status/{phone}`
+    function isValidLiveStatus(data, phone) {
+      return hasOnlyAllowedFields([
+               'phoneNumber', 'name', 'installId', 'fcmToken',
+               'isStreamingLocation', 'shareDurationMinutes', 'shareExpiresAt',
+               'location', 'battery', 'soundMode', 'deviceState',
+               'activity', 'weather', 'fallAlert', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['updatedAt']) &&
+             (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber == phone)) &&
+             isValidOptionalString(data, 'name', 1, 60) &&
+             isValidOptionalString(data, 'installId', 0, 64) &&
+             isValidOptionalString(data, 'fcmToken', 0, 512) &&
+             isValidOptionalBool(data, 'isStreamingLocation') &&
+             isValidOptionalIntRange(data, 'shareDurationMinutes', -1, 1440) &&
+             isValidOptionalTimestampOrMillis(data, 'shareExpiresAt') &&
+             (!('location' in data) || isValidLocationMap(data.location)) &&
+             (!('battery' in data) || isValidBatteryMap(data.battery)) &&
+             (!('soundMode' in data) || isValidSoundModeMap(data.soundMode)) &&
+             (!('deviceState' in data) || isValidDeviceStateMap(data.deviceState)) &&
+             (!('activity' in data) || isValidActivityMap(data.activity)) &&
+             (!('weather' in data) || isValidWeatherMap(data.weather)) &&
+             (!('fallAlert' in data) || isValidFallAlertMap(data.fallAlert)) &&
+             isValidTimestampOrMillis(data.updatedAt);
+    }
+
+    // Validator for `watch_signals/{targetPhone}`
+    function isValidWatchSignal(data, targetPhone) {
+      return hasOnlyAllowedFields(['targetPhone', 'watchers', 'refreshRequestedAt']) &&
+             (!('targetPhone' in data) || (data.targetPhone is string && data.targetPhone == targetPhone)) &&
+             (!('watchers' in data) || isValidMap(data.watchers, 50)) &&
+             isValidOptionalTimestampOrMillis(data, 'refreshRequestedAt');
+    }
+
+    // Validator for `crashes/{logId}`
+    function isValidCrashLog(data, logId) {
+      return hasOnlyAllowedFields([
+               'logId', 'seq', 'versionTag', 'versionCode', 'deviceId',
+               'timestamp', 'time', 'level', 'tag', 'message',
+               'stackTrace', 'device', 'phone'
+             ]) &&
+             hasRequiredFields([
+               'logId', 'seq', 'versionTag', 'versionCode', 'deviceId',
+               'timestamp', 'time', 'level', 'tag', 'message',
+               'stackTrace', 'device', 'phone'
+             ]) &&
+             data.logId is string &&
+             data.logId == logId &&
+             data.seq is int && data.seq >= 0 &&
+             isValidStringBounds(data.versionTag, 1, 32) &&
+             data.versionCode is int && data.versionCode >= 0 &&
+             isValidStringBounds(data.deviceId, 1, 64) &&
+             isValidTimestampOrMillis(data.timestamp) &&
+             isValidStringBounds(data.time, 1, 40) &&
+             data.level == 'CRASH' &&
+             isValidStringBounds(data.tag, 1, 40) &&
+             isValidStringBounds(data.message, 0, 500) &&
+             isValidStringBounds(data.stackTrace, 0, 16000) &&
+             isValidStringBounds(data.device, 0, 120) &&
+             isValidStringBounds(data.phone, 0, 20);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Registered Users (`users/{phone}`)
+    // Note: `list` is open (`true`) for `observeAllRegisteredUsers()` contact discovery
+    // in the current unauthenticated phone-number architecture.
+    match /users/{phone} {
+      allow get: if isValidPhone(phone);
+      allow list: if true;
+      allow create: if isValidPhone(phone) && isValidUser(request.resource.data, phone);
+      allow update: if isValidPhone(phone) &&
+                    isValidUser(request.resource.data, phone) &&
+                    (!('phoneNumber' in resource.data) || areImmutableFieldsUnchanged(['phoneNumber']));
+      allow delete: if false;
+
+      // 2. Incoming Pairing Requests (`users/{phone}/family_requests/{requesterPhone}`)
+      // Note: `list` matches `.whereEqualTo("status", "PENDING")` in `observeIncomingPairRequests()`.
+      match /family_requests/{requesterPhone} {
+        allow get: if isValidPhone(phone) &&
+                   isValidPhone(requesterPhone) &&
+                   phone != requesterPhone;
+        allow list: if isValidPhone(phone) &&
+                    resource.data.status == 'PENDING';
+        allow create: if isValidPhone(phone) &&
+                      isValidPhone(requesterPhone) &&
+                      phone != requesterPhone &&
+                      exists(/databases/$(database)/documents/users/$(phone)) &&
+                      isValidFamilyRequest(request.resource.data, phone, requesterPhone);
+        allow update: if isValidPhone(phone) &&
+                      isValidPhone(requesterPhone) &&
+                      phone != requesterPhone &&
+                      isValidFamilyRequest(request.resource.data, phone, requesterPhone) &&
+                      areImmutableFieldsUnchanged(['requesterPhone', 'receiverPhone']) &&
+                      isValidRequestStatusTransition();
+        allow delete: if isValidPhone(phone) &&
+                      isValidPhone(requesterPhone) &&
+                      phone != requesterPhone;
+      }
+    }
+
+    // 3. Live Device Status & Telemetry (`live_status/{phone}`)
+    // Single-doc `get`/listener only; bulk `list` denied to prevent GPS/telemetry scraping.
+    match /live_status/{phone} {
+      allow get: if isValidPhone(phone);
+      allow list: if false;
+      allow create: if isValidPhone(phone) && isValidLiveStatus(request.resource.data, phone);
+      allow update: if isValidPhone(phone) &&
+                    isValidLiveStatus(request.resource.data, phone) &&
+                    (!('phoneNumber' in resource.data) || areImmutableFieldsUnchanged(['phoneNumber']));
+      allow delete: if false;
+    }
+
+    // 4. Watcher Presence & On-Demand Refresh (`watch_signals/{targetPhone}`)
+    // Single-doc `get`/listener only; bulk `list` denied.
+    match /watch_signals/{targetPhone} {
+      allow get: if isValidPhone(targetPhone);
+      allow list: if false;
+      allow create: if isValidPhone(targetPhone) &&
+                    isValidWatchSignal(request.resource.data, targetPhone);
+      allow update: if isValidPhone(targetPhone) &&
+                    isValidWatchSignal(request.resource.data, targetPhone) &&
+                    (!('targetPhone' in resource.data) || areImmutableFieldsUnchanged(['targetPhone']));
+      allow delete: if false;
+    }
+
+    // 5. Write-Only Crash Reports (`crashes/{logId}`)
+    match /crashes/{logId} {
+      allow read: if false;
+      allow create: if isValidCrashLogId(logId) &&
+                    isValidCrashLog(request.resource.data, logId);
+      allow update, delete: if false;
+    }
+
+    // 6. Default Deny Everything Else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
