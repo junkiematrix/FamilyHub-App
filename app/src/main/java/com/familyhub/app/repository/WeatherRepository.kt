@@ -2,9 +2,9 @@ package com.familyhub.app.repository
 
 import com.familyhub.app.data.model.WeatherCondition
 import com.familyhub.app.data.model.WeatherData
+import com.familyhub.app.data.remote.RemoteLogger
 import com.familyhub.app.util.wmoCodeToCondition
 import com.familyhub.app.util.wmoCodeToDescription
-import com.google.gson.annotations.SerializedName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import retrofit2.Retrofit
@@ -49,7 +49,7 @@ class WeatherRepository @Inject constructor() {
 
     private val httpClient = okhttp3.OkHttpClient.Builder()
         .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
         .build()
 
     private val api: OpenMeteoApi by lazy {
@@ -61,46 +61,35 @@ class WeatherRepository @Inject constructor() {
             .create(OpenMeteoApi::class.java)
     }
 
-    suspend fun getWeather(lat: Double, lng: Double): WeatherData = withContext(Dispatchers.IO) {
-        if (lat == 0.0 && lng == 0.0) {
-            return@withContext WeatherData(
-                temperature = 26.0,
-                feelsLike = 28.0,
-                humidity = 55,
-                condition = WeatherCondition.CLEAR,
-                conditionDescription = "Clear Sky",
-                windSpeed = 12.0,
-                localTime = java.time.LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm")),
-                timezone = "Auto"
-            )
-        }
+    suspend fun getWeather(lat: Double, lng: Double): WeatherData? = withContext(Dispatchers.IO) {
+        if (lat == 0.0 && lng == 0.0) return@withContext null
         try {
             val response = api.getCurrentWeather(lat, lng)
-            val current = response.current ?: return@withContext WeatherData()
+            val current = response.current ?: return@withContext null
 
             val condition = wmoCodeToCondition(current.weather_code)
             val description = wmoCodeToDescription(current.weather_code)
 
-            // Get local time at receiver's timezone
             val localTimeStr = try {
                 val zone = ZoneId.of(response.timezone.ifBlank { "UTC" })
                 LocalTime.now(zone).format(DateTimeFormatter.ofPattern("HH:mm"))
             } catch (e: Exception) {
-                "--:--"
+                LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
             }
 
             WeatherData(
                 temperature          = current.temperature_2m,
                 feelsLike            = current.apparent_temperature,
-                humidity             = current.relative_humidity_2m,
+                humidity             = current.relative_humidity_2m.coerceIn(0, 100),
                 condition            = condition,
                 conditionDescription = description,
-                windSpeed            = current.wind_speed_10m,
+                windSpeed            = current.wind_speed_10m.coerceAtLeast(0.0),
                 localTime            = localTimeStr,
                 timezone             = response.timezone
             )
         } catch (e: Exception) {
-            WeatherData(conditionDescription = "Unable to fetch weather")
+            RemoteLogger.warn(tag = "WeatherRepo", message = "Open-Meteo weather fetch failed: ${e.message}")
+            null
         }
     }
 }

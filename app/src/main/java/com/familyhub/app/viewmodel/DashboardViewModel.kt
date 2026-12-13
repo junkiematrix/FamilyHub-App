@@ -166,6 +166,18 @@ class DashboardViewModel @Inject constructor(
                         _uiState.update { it.copy(fallEvent = fall, isFallAlertActive = true) }
                     }
                 }
+                if (_uiState.value.selectedMember?.normalizedPhone == phone &&
+                    status.weather == null &&
+                    status.location != null &&
+                    (status.location.latitude != 0.0 || status.location.longitude != 0.0) &&
+                    _uiState.value.fallbackWeather == null
+                ) {
+                    viewModelScope.launch {
+                        weatherRepo.getWeather(status.location.latitude, status.location.longitude)?.let { w ->
+                            _uiState.update { it.copy(fallbackWeather = w) }
+                        }
+                    }
+                }
             }
             rebuildPairedMembersList()
         }
@@ -269,7 +281,7 @@ class DashboardViewModel @Inject constructor(
             while (isActive) {
                 firestoreSync.setWatcherHeartbeat(target, own, active = true, requestRefresh = first)
                 first = false
-                delay(25_000L)
+                delay(15_000L)
             }
         }
     }
@@ -311,16 +323,17 @@ class DashboardViewModel @Inject constructor(
                     rebuildPairedMembersList()
                 }
 
-                // Weather fallback from remote coordinates if weather field is still null
+                // Weather fallback from remote coordinates whenever weather field is missing or user tapped Weather
                 val selectedStatus = liveStatusCache[target]
                 if ((module == "weather" || module == "all" || module == "map") &&
-                    selectedStatus?.weather == null &&
+                    (selectedStatus?.weather == null || module == "weather") &&
                     selectedStatus?.location != null
                 ) {
                     val loc = selectedStatus.location
                     if (loc.latitude != 0.0 || loc.longitude != 0.0) {
-                        val w = weatherRepo.getWeather(loc.latitude, loc.longitude)
-                        _uiState.update { it.copy(fallbackWeather = w) }
+                        weatherRepo.getWeather(loc.latitude, loc.longitude)?.let { w ->
+                            _uiState.update { it.copy(fallbackWeather = w) }
+                        }
                     }
                 }
             } catch (e: Throwable) {

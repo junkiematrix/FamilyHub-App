@@ -216,9 +216,12 @@ class ReceiverForegroundService : Service() {
 
                 if (newPairs.isNotEmpty()) {
                     updateHardwareListeners(enabled = true)
+                    evaluateStreamingPolicy()
                     if (!initialSnapshotPushedForPairs || prevPairs.isEmpty()) {
                         initialSnapshotPushedForPairs = true
-                        pushFullSnapshot(fetchFreshGps = true, fetchWeather = true, reason = "PairedInitialSync")
+                        serviceScope.launch {
+                            pushFullSnapshot(fetchFreshGps = true, fetchWeather = true, reason = "PairedInitialSync")
+                        }
                     }
                 } else {
                     initialSnapshotPushedForPairs = false
@@ -228,8 +231,8 @@ class ReceiverForegroundService : Service() {
                     if (prevPairs.isNotEmpty()) {
                         RemoteLogger.action(phone, TAG, "AllPairsStopped_SyncPaused")
                     }
+                    evaluateStreamingPolicy()
                 }
-                evaluateStreamingPolicy()
             }
         }
 
@@ -238,12 +241,14 @@ class ReceiverForegroundService : Service() {
             serviceScope.launch {
                 activeWatchers = signal.watchers
                 val reqAt = signal.refreshRequestedAt
+                evaluateStreamingPolicy()
                 if (pairedMembers.isNotEmpty() && reqAt > lastHandledRefreshAt) {
                     lastHandledRefreshAt = reqAt
                     RemoteLogger.action(phone, TAG, "RemoteRefreshTriggered", mapOf("refreshRequestedAt" to reqAt))
-                    pushFullSnapshot(fetchFreshGps = true, fetchWeather = true, reason = "RemoteRefresh")
+                    launch {
+                        pushFullSnapshot(fetchFreshGps = true, fetchWeather = true, reason = "RemoteRefresh")
+                    }
                 }
-                evaluateStreamingPolicy()
             }
         }
 
@@ -382,28 +387,17 @@ class ReceiverForegroundService : Service() {
         val phone = ownPhone
         if (phone.isBlank()) return
 
-        val loc: LocationData? = if (fetchFreshGps) {
-            locationRepo.getCurrentAccurateLocation()
-        } else {
-            locationRepo.getLastKnownLocation()
-        }
+        // Step 1: Publish core identity + instant hardware telemetry right away (zero blocking)
         val battery = runCatching { telemetryRepo.getBatteryStatus() }.getOrNull()
         val sound = runCatching { telemetryRepo.getSoundMode() }.getOrNull()
         val device = runCatching { telemetryRepo.getDeviceState() }.getOrNull()
-        val activity = runCatching { telemetryRepo.getActivityStatus(loc) }.getOrNull()
-
-        if (fetchWeather && loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
-            runCatching { weatherRepo.getWeather(loc.latitude, loc.longitude) }.getOrNull()?.let {
-                cachedWeather = it
-                lastWeatherFetchAt = System.currentTimeMillis()
-            }
-        }
+        val initialActivity = runCatching { telemetryRepo.getActivityStatus(null) }.getOrNull()
 
         lastPushedBattery = battery ?: lastPushedBattery
         lastPushedSound = sound ?: lastPushedSound
         lastPushedDevice = device ?: lastPushedDevice
 
-        val fields = mutableMapOf<String, Any?>(
+        val coreFields = mutableMapOf<String, Any?>(
             "name" to ownName,
             "installId" to ownInstallId,
             "isStreamingLocation" to currentlyStreamingGps,
@@ -412,18 +406,58 @@ class ReceiverForegroundService : Service() {
             "battery" to battery,
             "soundMode" to sound,
             "deviceState" to device,
-            "activity" to activity,
-            "weather" to cachedWeather
+            "activity" to initialActivity
         )
-        if (loc != null) fields["location"] = loc
+        val coreOk = firestoreSync.publishLiveFields(phone, coreFields)
 
-        firestoreSync.publishLiveFields(phone, fields)
+        // Step 2: Acquire accurate location across Play Services + native OS LocationManager
+        val loc: LocationData? = if (fetchFreshGps) {
+            locationRepo.getCurrentAccurateLocation()
+        } else {
+            locationRepo.getLastKnownLocation()
+        }
+        var locOk = false
+        if (loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
+            val locActivity = runCatching { telemetryRepo.getActivityStatus(loc) }.getOrNull()
+            locOk = firestoreSync.publishLiveFields(
+                phone,
+                mapOf(
+                    "location" to loc,
+                    "activity" to (locActivity ?: initialActivity)
+                )
+            )
+        } else {
+            RemoteLogger.warn(
+                phone,
+                TAG,
+                "Snapshot location unavailable ($reason)",
+                mapOf(
+                    "hasPerm" to locationRepo.hasLocationPermission(),
+                    "sysLocOn" to locationRepo.isSystemLocationEnabled()
+                )
+            )
+        }
+
+        // Step 3: Fetch and publish local weather for those coordinates
+        var weatherOk = false
+        if (fetchWeather && loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
+            val freshWeather = runCatching { weatherRepo.getWeather(loc.latitude, loc.longitude) }.getOrNull()
+            if (freshWeather != null) {
+                cachedWeather = freshWeather
+                lastWeatherFetchAt = System.currentTimeMillis()
+                weatherOk = firestoreSync.publishLiveFields(phone, mapOf("weather" to freshWeather))
+            }
+        }
+
         RemoteLogger.info(
             phone,
             TAG,
             "Published snapshot ($reason)",
             mapOf(
+                "coreOk" to coreOk,
                 "hasLocation" to (loc != null),
+                "locOk" to locOk,
+                "weatherOk" to weatherOk,
                 "sound" to sound?.mode?.name,
                 "isLocked" to device?.isLocked,
                 "battery" to battery?.percentage

@@ -50,19 +50,26 @@ fun MapSection(
     LaunchedEffect(Unit) {
         runCatching { MapsInitializer.initialize(context) }
     }
-    val mapLatLng = location?.toLatLng() ?: LatLng(20.5937, 78.9629) // Default: India center
+    val hasValidLocation = location != null && (location.latitude != 0.0 || location.longitude != 0.0)
+    val mapLatLng = if (hasValidLocation) {
+        location!!.toLatLng()
+    } else {
+        LatLng(20.5937, 78.9629)
+    }
 
     val cameraPositionState = rememberCameraPositionState {
         position = CameraPosition.fromLatLngZoom(mapLatLng, 15f)
     }
+    val markerState = rememberMarkerState(position = mapLatLng)
 
-    // Animate camera when location updates safely
-    LaunchedEffect(location) {
-        if (location != null) {
+    // Move marker and animate camera when location updates safely
+    LaunchedEffect(hasValidLocation, mapLatLng.latitude, mapLatLng.longitude) {
+        if (hasValidLocation) {
+            markerState.position = mapLatLng
             runCatching {
                 cameraPositionState.animate(
                     CameraUpdateFactory.newLatLngZoom(mapLatLng, 16f),
-                    durationMs = 1000
+                    durationMs = 800
                 )
             }
         }
@@ -72,30 +79,30 @@ fun MapSection(
         modifier = modifier
             .clip(RoundedCornerShape(28.dp))
     ) {
-        // Map
-        GoogleMap(
-            modifier = Modifier
-                .fillMaxSize()
-                .clip(RoundedCornerShape(28.dp)),
-            cameraPositionState = cameraPositionState,
-            properties = MapProperties(
-                isMyLocationEnabled = false,
-                mapType = MapType.NORMAL
-            ),
-            uiSettings = MapUiSettings(
-                zoomControlsEnabled = false,
-                myLocationButtonEnabled = false,
-                compassEnabled = true
-            ),
-            onMapClick = {
-                openGoogleMaps(context, location, memberName)
-            }
-        ) {
-            if (location != null) {
+        if (hasValidLocation) {
+            // Map
+            GoogleMap(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(28.dp)),
+                cameraPositionState = cameraPositionState,
+                properties = MapProperties(
+                    isMyLocationEnabled = false,
+                    mapType = MapType.NORMAL
+                ),
+                uiSettings = MapUiSettings(
+                    zoomControlsEnabled = false,
+                    myLocationButtonEnabled = false,
+                    compassEnabled = true
+                ),
+                onMapClick = {
+                    openGoogleMaps(context, location, memberName)
+                }
+            ) {
                 // Accuracy circle
                 Circle(
                     center      = mapLatLng,
-                    radius      = location.accuracy.toDouble(),
+                    radius      = location!!.accuracy.toDouble().coerceAtLeast(10.0),
                     fillColor   = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
                     strokeColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f),
                     strokeWidth = 2f
@@ -103,7 +110,8 @@ fun MapSection(
 
                 // Circular profile picture marker
                 MarkerComposable(
-                    state = MarkerState(position = mapLatLng),
+                    keys = arrayOf(mapLatLng.latitude, mapLatLng.longitude, memberName, photoUri ?: ""),
+                    state = markerState,
                     title = memberName,
                     snippet = location.address.ifBlank { "${location.latitude}, ${location.longitude}" },
                     onClick = {
@@ -152,35 +160,69 @@ fun MapSection(
                     }
                 }
             }
+        } else {
+            // Honest waiting state (never show a wrong fallback city on the map!)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.LocationSearching,
+                        contentDescription = null,
+                        modifier = Modifier.size(36.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        "Locating $memberName...",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        "Ensure Location & permissions are enabled on $memberName's phone, then tap Refresh.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
 
         // Overlay: Open in Google Maps button (top-right)
-        Surface(
-            onClick = { openGoogleMaps(context, location) },
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-            shadowElevation = 2.dp,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
+        if (hasValidLocation) {
+            Surface(
+                onClick = { openGoogleMaps(context, location, memberName) },
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                shadowElevation = 2.dp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(12.dp)
             ) {
-                Icon(
-                    Icons.Filled.Directions,
-                    contentDescription = "Open Google Maps",
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    "Google Maps",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.Directions,
+                        contentDescription = "Open Google Maps",
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "Google Maps",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         }
 
@@ -210,26 +252,8 @@ fun MapSection(
                     labelColor     = MaterialTheme.colorScheme.onPrimaryContainer
                 )
             )
-        } else if (location == null) {
-            // No location yet
-            Surface(
-                modifier  = Modifier.align(Alignment.Center),
-                shape     = RoundedCornerShape(16.dp),
-                color     = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.9f)
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(Icons.Filled.LocationOff, contentDescription = null,
-                        modifier = Modifier.size(32.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(8.dp))
-                    Text("Waiting for location...",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
+        } else if (!hasValidLocation) {
+            // No overlay needed; waiting placeholder is already shown in the box center
         }
 
         // Refresh FAB (bottom-right)
@@ -255,7 +279,7 @@ fun MapSection(
         }
 
         // Standby (Battery Saver) indicator when streaming is paused
-        if (!isStreaming && location != null) {
+        if (!isStreaming && hasValidLocation) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.TopStart)
